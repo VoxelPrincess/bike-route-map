@@ -1,0 +1,56 @@
+{
+  "configuration": {
+    "experimental_model": false,
+    "generator_interval_ms": null,
+    "max_attempts": 10,
+    "mock_delay_ms": 100.0,
+    "mock_outcome": "success",
+    "name": "current",
+    "slots": 1,
+    "visitors": 5,
+    "window_seconds": 60
+  },
+  "counts": {
+    "admitted_attempts": 1,
+    "error_codes": {},
+    "errors": 0,
+    "incoming": 5,
+    "mock_calls": 1,
+    "mock_max_concurrency": 1,
+    "route_busy": 4,
+    "route_rate_limited": 0,
+    "successful_responses": 1
+  },
+  "environment": {
+    "anyio": "4.16.0",
+    "fastapi": "0.115.2",
+    "platform": "macOS-27.0.1-arm64-arm-64bit",
+    "pydantic": "2.14.3",
+    "python": "3.11.15",
+    "requests": "2.34.2",
+    "starlette": "0.40.0"
+  },
+  "latency": {
+    "errors": {
+      "count": 0,
+      "p50_ms": null,
+      "p95_ms": null
+    },
+    "rejected": {
+      "count": 4,
+      "p50_ms": 0.8795829489827156,
+      "p95_ms": 0.9840000420808792
+    },
+    "successful": {
+      "count": 1,
+      "p50_ms": 111.10404087230563,
+      "p95_ms": 111.10404087230563
+    }
+  },
+  "measurement": {
+    "duration_seconds": 0.11170008382759988,
+    "purpose": "short response-composition sample, not performance",
+    "wall_clock": "time.monotonic"
+  },
+  "mode": "burst"
+}

@@ -1,0 +1,5 @@
+started_at=2026-12-03T20:25:05+0200
+working_directory=/Users/anna/Projects/bike-route-map/backend
+command=PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python tests/mock_route_load.py --mode window --configuration experimental --visitors 20 --delay-ms 100 --outcome success --seconds 5 --interval-ms 100
+exit_code=0
+validation_exit_code=0

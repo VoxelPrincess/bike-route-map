@@ -1,0 +1,80 @@
+{
+  "configuration": {
+    "experimental_model": true,
+    "generator_interval_ms": 100.0,
+    "max_attempts": 30,
+    "mock_delay_ms": 100.0,
+    "mock_outcome": "success",
+    "name": "experimental",
+    "slots": 5,
+    "visitors": 5,
+    "window_seconds": 60
+  },
+  "counts": {
+    "admitted_attempts": 25,
+    "error_codes": {},
+    "errors": 0,
+    "incoming": 215,
+    "mock_calls": 25,
+    "mock_max_concurrency": 5,
+    "route_busy": 0,
+    "route_rate_limited": 190,
+    "successful_responses": 25
+  },
+  "environment": {
+    "anyio": "4.16.0",
+    "fastapi": "0.115.2",
+    "platform": "macOS-27.0.1-arm64-arm-64bit",
+    "pydantic": "2.14.3",
+    "python": "3.11.15",
+    "requests": "2.34.2",
+    "starlette": "0.40.0"
+  },
+  "latency": {
+    "errors": {
+      "count": 0,
+      "p50_ms": null,
+      "p95_ms": null
+    },
+    "rejected": {
+      "count": 190,
+      "p50_ms": 3.7163340020924807,
+      "p95_ms": 6.544874981045723
+    },
+    "successful": {
+      "count": 25,
+      "p50_ms": 109.31658302433789,
+      "p95_ms": 111.22016701847315
+    }
+  },
+  "measurement": {
+    "cpu_method": "time.process_time, process user + system CPU",
+    "cpu_percent_of_one_core": 5.847414815174577,
+    "cpu_seconds": 0.29245,
+    "duration_seconds": 5.001355457818136,
+    "process_lifetime_peak_rss_bytes": 54575104,
+    "requested_start_window_seconds": 5.0,
+    "rss_method": "getrusage(RUSAGE_SELF).ru_maxrss; includes warmup",
+    "scope": "whole process: ASGI backend, generator and mock",
+    "wall_clock": "time.monotonic; includes drain of started requests",
+    "window_memory_method": "tracemalloc started after warmup",
+    "window_python_traced_peak_bytes": 156326
+  },
+  "mode": "window",
+  "throughput_per_second": {
+    "admitted": 4.998644909535457,
+    "incoming_completed": 42.988346222004935,
+    "successful": 4.998644909535457
+  },
+  "warmup_counts": {
+    "admitted_attempts": 5,
+    "error_codes": {},
+    "errors": 0,
+    "incoming": 5,
+    "mock_calls": 5,
+    "mock_max_concurrency": 5,
+    "route_busy": 0,
+    "route_rate_limited": 0,
+    "successful_responses": 5
+  }
+}
