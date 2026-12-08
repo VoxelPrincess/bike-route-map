@@ -1,0 +1,395 @@
+"""Standalone process admission and persistent route quota accounting."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import re
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Callable, Deque, List, Optional, Tuple
+from uuid import uuid4
+
+from quota_store import (
+    ConditionalWriteConflict,
+    JournalSnapshot,
+    QuotaJournalStore,
+    QuotaStoreError,
+)
+
+
+WINDOW_SECONDS = 60.0
+DAILY_WINDOW = timedelta(seconds=86_400)
+DEFAULT_ORS_ATTEMPTS = 10
+DEFAULT_BLOB_CHECKS = 30
+DEFAULT_PUBLIC_LIMIT = 1_500
+DEFAULT_BROWSER_LIMIT = 3
+DEFAULT_SLOTS = 1
+DEFAULT_OPERATION_DEADLINE_SECONDS = 1.0
+MAX_CONDITIONAL_WRITES = 3
+_CLIENT_ID_PATTERN = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+
+
+class QuotaRejected(Exception):
+    """A stable local rejection; endpoint translation is intentionally separate."""
+
+    def __init__(self, code: str, *, retry_after: Optional[int] = None) -> None:
+        super().__init__(code)
+        self.code = code
+        self.retry_after = retry_after
+
+
+class InvalidClientId(QuotaRejected):
+    def __init__(self) -> None:
+        super().__init__("client_id_required")
+
+
+def normalize_client_id(value: str) -> str:
+    if not isinstance(value, str):
+        raise InvalidClientId()
+    normalized = value.strip()
+    if normalized.startswith("{") and normalized.endswith("}"):
+        normalized = normalized[1:-1]
+    normalized = normalized.lower()
+    if not _CLIENT_ID_PATTERN.fullmatch(normalized):
+        raise InvalidClientId()
+    return normalized
+
+
+def _retry_after(oldest: float, now: float, window_seconds: float) -> int:
+    return max(1, math.ceil(oldest + window_seconds - now))
+
+
+@dataclass
+class ProcessReservation:
+    reservation_id: str
+    client_id: str
+    _owner: "ProcessAdmission" = field(repr=False)
+    _released: bool = field(default=False, init=False, repr=False)
+
+    def release_slot(self) -> None:
+        if not self._released:
+            self._released = True
+            self._owner._release_slot()
+
+
+class ProcessAdmission:
+    """Nonblocking slots and independent rolling windows, all process-local."""
+
+    def __init__(
+        self,
+        *,
+        slots: int = DEFAULT_SLOTS,
+        ors_attempt_limit: int = DEFAULT_ORS_ATTEMPTS,
+        blob_check_limit: int = DEFAULT_BLOB_CHECKS,
+        window_seconds: float = WINDOW_SECONDS,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+        busy_retry_after: int = 1,
+    ) -> None:
+        if slots < 1:
+            raise ValueError("slots must be at least one")
+        if ors_attempt_limit < 1 or blob_check_limit < 1:
+            raise ValueError("window limits must be at least one")
+        if window_seconds <= 0 or busy_retry_after < 1:
+            raise ValueError("window and retry values must be positive")
+        self.slots = slots
+        self.ors_attempt_limit = ors_attempt_limit
+        self.blob_check_limit = blob_check_limit
+        self.window_seconds = window_seconds
+        self.busy_retry_after = busy_retry_after
+        self._clock = monotonic_clock
+        self._slots = threading.BoundedSemaphore(slots)
+        self._lock = threading.Lock()
+        self._ors_attempts: Deque[Tuple[float, str]] = deque()
+        self._blob_checks: Deque[Tuple[float, str]] = deque()
+
+    def try_reserve(self, client_id: str) -> ProcessReservation:
+        normalized_id = normalize_client_id(client_id)
+        if not self._slots.acquire(blocking=False):
+            raise QuotaRejected("route_busy", retry_after=self.busy_retry_after)
+
+        reservation_id = str(uuid4())
+        try:
+            with self._lock:
+                now = self._clock()
+                self._expire_windows(now)
+                if len(self._ors_attempts) >= self.ors_attempt_limit:
+                    retry = _retry_after(
+                        self._ors_attempts[0][0], now, self.window_seconds
+                    )
+                    raise QuotaRejected("route_rate_limited", retry_after=retry)
+
+                self._ors_attempts.append((now, reservation_id))
+                if len(self._blob_checks) >= self.blob_check_limit:
+                    retry = _retry_after(
+                        self._blob_checks[0][0], now, self.window_seconds
+                    )
+                    self._remove_attempt_locked(reservation_id)
+                    raise QuotaRejected(
+                        "quota_check_rate_limited", retry_after=retry
+                    )
+
+                self._blob_checks.append((now, reservation_id))
+                return ProcessReservation(
+                    reservation_id=reservation_id,
+                    client_id=normalized_id,
+                    _owner=self,
+                )
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def rollback_attempt(self, reservation_id: str) -> None:
+        with self._lock:
+            self._remove_attempt_locked(reservation_id)
+
+    def _remove_attempt_locked(self, reservation_id: str) -> None:
+        self._ors_attempts = deque(
+            (timestamp, current_id)
+            for timestamp, current_id in self._ors_attempts
+            if current_id != reservation_id
+        )
+
+    def _expire_windows(self, now: float) -> None:
+        while (
+            self._ors_attempts
+            and now - self._ors_attempts[0][0] >= self.window_seconds
+        ):
+            self._ors_attempts.popleft()
+        while (
+            self._blob_checks
+            and now - self._blob_checks[0][0] >= self.window_seconds
+        ):
+            self._blob_checks.popleft()
+
+    def _release_slot(self) -> None:
+        self._slots.release()
+
+    @property
+    def counts(self) -> Tuple[int, int]:
+        with self._lock:
+            self._expire_windows(self._clock())
+            return len(self._ors_attempts), len(self._blob_checks)
+
+
+@dataclass
+class _WriteState:
+    in_flight: bool = False
+    confirmed: bool = False
+
+
+class PersistentQuotaAccountant:
+    """Reserve daily budgets independently of any HTTP endpoint."""
+
+    def __init__(
+        self,
+        store: QuotaJournalStore,
+        *,
+        admission: Optional[ProcessAdmission] = None,
+        public_limit: int = DEFAULT_PUBLIC_LIMIT,
+        browser_limit: int = DEFAULT_BROWSER_LIMIT,
+        operation_deadline_seconds: float = DEFAULT_OPERATION_DEADLINE_SECONDS,
+        utc_clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ) -> None:
+        if public_limit < 1 or browser_limit < 1:
+            raise ValueError("daily limits must be at least one")
+        if operation_deadline_seconds <= 0:
+            raise ValueError("operation deadline must be positive")
+        self._store = store
+        self.admission = admission or ProcessAdmission()
+        self.public_limit = public_limit
+        self.browser_limit = browser_limit
+        self.operation_deadline_seconds = operation_deadline_seconds
+        self._utc_clock = utc_clock
+
+    async def reserve(self, client_id: str) -> ProcessReservation:
+        permit = self.admission.try_reserve(client_id)
+        state = _WriteState()
+        try:
+            await asyncio.wait_for(
+                self._reserve_daily(permit, state),
+                timeout=self.operation_deadline_seconds,
+            )
+        except asyncio.TimeoutError as exc:
+            self._finish_failed_reservation(permit, state)
+            raise QuotaRejected("quota_store_unavailable") from exc
+        except asyncio.CancelledError:
+            self._finish_failed_reservation(permit, state)
+            raise
+        except QuotaRejected:
+            self._finish_failed_reservation(permit, state)
+            raise
+        except Exception as exc:
+            self._finish_failed_reservation(permit, state)
+            raise QuotaRejected("quota_store_unavailable") from exc
+        return permit
+
+    def _finish_failed_reservation(
+        self, permit: ProcessReservation, state: _WriteState
+    ) -> None:
+        if not state.in_flight and not state.confirmed:
+            self.admission.rollback_attempt(permit.reservation_id)
+        permit.release_slot()
+
+    async def _reserve_daily(
+        self, permit: ProcessReservation, state: _WriteState
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.operation_deadline_seconds
+
+        for write_number in range(1, MAX_CONDITIONAL_WRITES + 1):
+            remaining = self._remaining(loop, deadline)
+            snapshot = await self._store.read(timeout=remaining)
+            records = self._parse_snapshot(snapshot)
+            now = self._utc_now()
+            active = [
+                record
+                for record in records
+                if now - record["timestamp"] < DAILY_WINDOW
+            ]
+            self._check_budgets(active, permit.client_id, now)
+
+            timestamp_text = now.isoformat(timespec="microseconds").replace(
+                "+00:00", "Z"
+            )
+            updated = [
+                {
+                    "reservation_id": record["reservation_id"],
+                    "client_id": record["client_id"],
+                    "timestamp": record["timestamp"]
+                    .astimezone(timezone.utc)
+                    .isoformat(timespec="microseconds")
+                    .replace("+00:00", "Z"),
+                }
+                for record in active
+            ] + [
+                {
+                    "reservation_id": permit.reservation_id,
+                    "client_id": permit.client_id,
+                    "timestamp": timestamp_text,
+                }
+            ]
+            body = json.dumps(
+                {"reservations": updated},
+                ensure_ascii=True,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+
+            remaining = self._remaining(loop, deadline)
+            state.in_flight = True
+            try:
+                await self._store.write(
+                    body,
+                    etag=snapshot.etag,
+                    timeout=remaining,
+                )
+            except ConditionalWriteConflict:
+                state.in_flight = False
+                if write_number == MAX_CONDITIONAL_WRITES:
+                    raise QuotaRejected("quota_store_unavailable")
+                continue
+            state.in_flight = False
+            state.confirmed = True
+            return
+
+        raise QuotaRejected("quota_store_unavailable")
+
+    def _remaining(self, loop: asyncio.AbstractEventLoop, deadline: float) -> float:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise asyncio.TimeoutError()
+        return remaining
+
+    def _utc_now(self) -> datetime:
+        now = self._utc_clock()
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("UTC clock must return an aware datetime")
+        return now.astimezone(timezone.utc)
+
+    @staticmethod
+    def _parse_snapshot(snapshot: JournalSnapshot) -> List[dict]:
+        try:
+            decoded = json.loads(snapshot.body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise QuotaStoreError("Quota journal is not valid JSON") from exc
+        if not isinstance(decoded, dict) or set(decoded) != {"reservations"}:
+            raise QuotaStoreError("Quota journal has an invalid shape")
+        entries = decoded["reservations"]
+        if not isinstance(entries, list):
+            raise QuotaStoreError("Quota journal reservations must be a list")
+
+        records = []
+        seen_ids = set()
+        for entry in entries:
+            if not isinstance(entry, dict) or set(entry) != {
+                "reservation_id", "client_id", "timestamp"
+            }:
+                raise QuotaStoreError("Quota journal entry has an invalid shape")
+            reservation_id = entry["reservation_id"]
+            client_id = entry["client_id"]
+            timestamp_text = entry["timestamp"]
+            if (
+                not isinstance(reservation_id, str)
+                or not reservation_id
+                or reservation_id in seen_ids
+                or not isinstance(client_id, str)
+                or not _CLIENT_ID_PATTERN.fullmatch(client_id)
+                or not isinstance(timestamp_text, str)
+                or not timestamp_text.endswith("Z")
+            ):
+                raise QuotaStoreError("Quota journal entry has invalid values")
+            try:
+                timestamp = datetime.fromisoformat(timestamp_text[:-1] + "+00:00")
+            except ValueError as exc:
+                raise QuotaStoreError("Quota journal timestamp is invalid") from exc
+            if timestamp.utcoffset() != timedelta(0):
+                raise QuotaStoreError("Quota journal timestamp is not UTC")
+            seen_ids.add(reservation_id)
+            records.append(
+                {
+                    "reservation_id": reservation_id,
+                    "client_id": client_id,
+                    "timestamp": timestamp.astimezone(timezone.utc),
+                }
+            )
+        return records
+
+    def _check_budgets(
+        self, records: List[dict], client_id: str, now: datetime
+    ) -> None:
+        public_full = len(records) >= self.public_limit
+        client_records = [record for record in records if record["client_id"] == client_id]
+        browser_full = len(client_records) >= self.browser_limit
+        if not public_full and not browser_full:
+            return
+
+        public_retry = self._daily_retry_after(records, now) if public_full else None
+        browser_retry = (
+            self._daily_retry_after(client_records, now) if browser_full else None
+        )
+        if public_full and browser_full:
+            assert public_retry is not None and browser_retry is not None
+            raise QuotaRejected(
+                "public_quota_exhausted",
+                retry_after=max(public_retry, browser_retry),
+            )
+        if public_full:
+            assert public_retry is not None
+            raise QuotaRejected(
+                "public_quota_exhausted", retry_after=public_retry
+            )
+        assert browser_retry is not None
+        raise QuotaRejected("browser_quota_exhausted", retry_after=browser_retry)
+
+    @staticmethod
+    def _daily_retry_after(records: List[dict], now: datetime) -> int:
+        oldest = min(record["timestamp"] for record in records)
+        seconds = (oldest + DAILY_WINDOW - now).total_seconds()
+        return max(1, math.ceil(seconds))
