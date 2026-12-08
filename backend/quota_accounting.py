@@ -16,7 +16,9 @@ from uuid import uuid4
 
 from quota_store import (
     ConditionalWriteConflict,
+    InvalidJournalError,
     JournalSnapshot,
+    JournalNotFound,
     QuotaJournalStore,
     QuotaStoreError,
 )
@@ -39,10 +41,21 @@ _CLIENT_ID_PATTERN = re.compile(
 class QuotaRejected(Exception):
     """A stable local rejection; endpoint translation is intentionally separate."""
 
-    def __init__(self, code: str, *, retry_after: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        *,
+        retry_after: Optional[int] = None,
+        conditional_write_conflicts: int = 0,
+        reservation_outcome: str = "not_attempted",
+        failure_kind: Optional[str] = None,
+    ) -> None:
         super().__init__(code)
         self.code = code
         self.retry_after = retry_after
+        self.conditional_write_conflicts = conditional_write_conflicts
+        self.reservation_outcome = reservation_outcome
+        self.failure_kind = failure_kind
 
 
 class InvalidClientId(QuotaRejected):
@@ -71,6 +84,8 @@ class ProcessReservation:
     reservation_id: str
     client_id: str
     _owner: "ProcessAdmission" = field(repr=False)
+    conditional_write_conflicts: int = 0
+    reservation_outcome: str = "confirmed"
     _released: bool = field(default=False, init=False, repr=False)
 
     def release_slot(self) -> None:
@@ -182,6 +197,7 @@ class ProcessAdmission:
 class _WriteState:
     in_flight: bool = False
     confirmed: bool = False
+    conditional_write_conflicts: int = 0
 
 
 class PersistentQuotaAccountant:
@@ -218,16 +234,41 @@ class PersistentQuotaAccountant:
             )
         except asyncio.TimeoutError as exc:
             self._finish_failed_reservation(permit, state)
-            raise QuotaRejected("quota_store_unavailable") from exc
+            outcome = "unknown" if state.in_flight else "rejected"
+            raise QuotaRejected(
+                "quota_store_unavailable",
+                conditional_write_conflicts=state.conditional_write_conflicts,
+                reservation_outcome=outcome,
+                failure_kind="ambiguous_write" if state.in_flight else "deadline",
+            ) from exc
         except asyncio.CancelledError:
             self._finish_failed_reservation(permit, state)
             raise
-        except QuotaRejected:
+        except QuotaRejected as exc:
             self._finish_failed_reservation(permit, state)
+            if exc.reservation_outcome == "not_attempted":
+                exc.reservation_outcome = "unknown" if state.in_flight else "rejected"
+            exc.conditional_write_conflicts = state.conditional_write_conflicts
             raise
         except Exception as exc:
             self._finish_failed_reservation(permit, state)
-            raise QuotaRejected("quota_store_unavailable") from exc
+            failure_kind = (
+                "journal_missing"
+                if isinstance(exc, JournalNotFound)
+                else "journal_corrupt"
+                if isinstance(exc, InvalidJournalError)
+                else "ambiguous_write"
+                if state.in_flight
+                else "storage"
+            )
+            raise QuotaRejected(
+                "quota_store_unavailable",
+                conditional_write_conflicts=state.conditional_write_conflicts,
+                reservation_outcome="unknown" if state.in_flight else "rejected",
+                failure_kind=failure_kind,
+            ) from exc
+        permit.conditional_write_conflicts = state.conditional_write_conflicts
+        permit.reservation_outcome = "confirmed"
         return permit
 
     def _finish_failed_reservation(
@@ -292,6 +333,7 @@ class PersistentQuotaAccountant:
                 )
             except ConditionalWriteConflict:
                 state.in_flight = False
+                state.conditional_write_conflicts += 1
                 if write_number == MAX_CONDITIONAL_WRITES:
                     raise QuotaRejected("quota_store_unavailable")
                 continue
@@ -318,12 +360,12 @@ class PersistentQuotaAccountant:
         try:
             decoded = json.loads(snapshot.body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise QuotaStoreError("Quota journal is not valid JSON") from exc
+            raise InvalidJournalError("Quota journal is not valid JSON") from exc
         if not isinstance(decoded, dict) or set(decoded) != {"reservations"}:
-            raise QuotaStoreError("Quota journal has an invalid shape")
+            raise InvalidJournalError("Quota journal has an invalid shape")
         entries = decoded["reservations"]
         if not isinstance(entries, list):
-            raise QuotaStoreError("Quota journal reservations must be a list")
+            raise InvalidJournalError("Quota journal reservations must be a list")
 
         records = []
         seen_ids = set()
@@ -331,7 +373,7 @@ class PersistentQuotaAccountant:
             if not isinstance(entry, dict) or set(entry) != {
                 "reservation_id", "client_id", "timestamp"
             }:
-                raise QuotaStoreError("Quota journal entry has an invalid shape")
+                raise InvalidJournalError("Quota journal entry has an invalid shape")
             reservation_id = entry["reservation_id"]
             client_id = entry["client_id"]
             timestamp_text = entry["timestamp"]
@@ -344,13 +386,13 @@ class PersistentQuotaAccountant:
                 or not isinstance(timestamp_text, str)
                 or not timestamp_text.endswith("Z")
             ):
-                raise QuotaStoreError("Quota journal entry has invalid values")
+                raise InvalidJournalError("Quota journal entry has invalid values")
             try:
                 timestamp = datetime.fromisoformat(timestamp_text[:-1] + "+00:00")
             except ValueError as exc:
-                raise QuotaStoreError("Quota journal timestamp is invalid") from exc
+                raise InvalidJournalError("Quota journal timestamp is invalid") from exc
             if timestamp.utcoffset() != timedelta(0):
-                raise QuotaStoreError("Quota journal timestamp is not UTC")
+                raise InvalidJournalError("Quota journal timestamp is not UTC")
             seen_ids.add(reservation_id)
             records.append(
                 {

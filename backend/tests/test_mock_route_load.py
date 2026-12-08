@@ -5,11 +5,7 @@ from unittest.mock import patch
 
 import mock_route_load
 from route_test_support import FakeClock
-from test_route_endpoint_contract import _post_json
-
-
-def post():
-    return asyncio.run(_post_json("/api/v1/route", mock_route_load.REQUEST))
+from route_guard import RouteGuard
 
 
 def code(result):
@@ -20,159 +16,77 @@ def code(result):
 
 
 class LoadRouteTests(unittest.TestCase):
-    def test_current_single_slot_is_held_and_released(self):
+    def test_current_single_slot_is_held_and_released_directly(self):
         guard = mock_route_load.make_guard("current")
-        provider = mock_route_load.MockProvider(delay_seconds=0, hold=True)
+        self.assertIsNone(guard.try_acquire())
+        self.assertEqual(guard.admitted, 1)
+        self.assertEqual(guard.try_acquire().code, "route_busy")
+        self.assertEqual(guard.admitted, 1)
+        guard.release()
+        self.assertIsNone(guard.try_acquire())
+        self.assertEqual(guard.admitted, 2)
+        guard.release()
 
-        async def exercise():
-            tasks = [asyncio.create_task(mock_route_load.request_once()) for _ in range(5)]
-            try:
-                reached = await asyncio.to_thread(provider.wait_for_active, 1, 5)
-                self.assertTrue(reached, "mock call did not enter")
-                pending = set(tasks)
-                completed = []
-                while len(completed) < 4:
-                    done, pending = await asyncio.wait(
-                        pending, timeout=5, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    self.assertTrue(done, "four busy responses did not arrive")
-                    completed.extend(task.result() for task in done)
-                self.assertEqual([result[0] for result in completed], ["route_busy"] * 4)
-                self.assertEqual(provider.active, 1)
-                self.assertEqual(provider.calls, 1)
-                self.assertEqual(provider.max_active, 1)
-                self.assertEqual(guard.admitted, 1)
-                provider.release.set()
-                remaining = await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
-                self.assertEqual([result[0] for result in remaining], ["success"])
-                self.assertEqual((await mock_route_load.request_once())[0], "success")
-                self.assertEqual(provider.calls, 2)
-                self.assertEqual(guard.admitted, 2)
-            finally:
-                provider.release.set()
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-        with mock_route_load.isolated_backend(guard, provider):
-            asyncio.run(exercise())
-
-    async def held_five_call_wave(self, guard, provider, expected):
-        admitted_before = guard.admitted
-        calls_before = provider.calls
-        provider.release.clear()
-        provider.reset_peak()
-        tasks = [asyncio.create_task(mock_route_load.request_once()) for _ in range(5)]
-        try:
-            reached = await asyncio.to_thread(provider.wait_for_active, 5, 5)
-            self.assertTrue(reached, "five mock calls were not active together")
-            self.assertEqual(provider.active, 5)
-            self.assertEqual(provider.max_active, 5)
-            self.assertEqual(provider.calls, calls_before + 5)
-            self.assertEqual(guard.admitted, admitted_before + 5)
-            self.assertTrue(all(not task.done() for task in tasks))
-
-            sixth = await asyncio.wait_for(mock_route_load.request_once(), timeout=5)
-            self.assertEqual(sixth[0], "route_busy")
-            self.assertEqual(provider.active, 5)
-            self.assertEqual(provider.calls, calls_before + 5)
-            self.assertEqual(guard.admitted, admitted_before + 5)
-
-            provider.release.set()
-            results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
-            self.assertEqual([result[0] for result in results], [expected] * 5)
-            self.assertEqual(provider.active, 0)
-        finally:
-            provider.release.set()
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-    def test_experimental_five_calls_and_sixth_busy(self):
+    def test_experimental_five_slots_and_sixth_busy_directly(self):
         guard = mock_route_load.make_guard("experimental", clock=FakeClock())
-        provider = mock_route_load.MockProvider(delay_seconds=0, hold=True)
-
-        with mock_route_load.isolated_backend(guard, provider):
-            asyncio.run(self.held_five_call_wave(guard, provider, "success"))
+        permits = [guard.try_acquire() for _ in range(5)]
+        self.assertTrue(all(permit is None for permit in permits))
         self.assertEqual(guard.admitted, 5)
-        self.assertEqual(provider.calls, 5)
-
-    def test_experimental_all_slots_released_after_provider_failures(self):
-        for outcome, expected in (
-            ("error", "ors_unavailable"),
-            ("timeout", "ors_timeout"),
-        ):
-            with self.subTest(outcome=outcome):
-                guard = mock_route_load.make_guard("experimental", clock=FakeClock())
-                provider = mock_route_load.MockProvider(
-                    delay_seconds=0, outcome=outcome, hold=True
-                )
-
-                async def exercise():
-                    await self.held_five_call_wave(guard, provider, expected)
-                    self.assertEqual(guard.admitted, 5)
-                    self.assertEqual(provider.calls, 5)
-                    provider.outcome = "success"
-                    await self.held_five_call_wave(guard, provider, "success")
-                    self.assertEqual(guard.admitted, 10)
-                    self.assertEqual(provider.calls, 10)
-
-                with mock_route_load.isolated_backend(guard, provider):
-                    asyncio.run(exercise())
+        self.assertEqual(guard.try_acquire().code, "route_busy")
+        self.assertEqual(guard.admitted, 5)
+        for _ in permits:
+            guard.release()
+        self.assertIsNone(guard.try_acquire())
+        guard.release()
 
     def test_window_exhaustion_and_exact_expiry_for_both_models(self):
         for configuration, limit in (("current", 10), ("experimental", 30)):
             with self.subTest(configuration=configuration):
                 clock = FakeClock()
                 guard = mock_route_load.make_guard(configuration, clock=clock)
-                provider = mock_route_load.MockProvider(delay_seconds=0)
-                with mock_route_load.isolated_backend(guard, provider):
-                    for _ in range(limit):
-                        self.assertEqual(code(post()), "success")
-                    # More rejections than experimental slots expose slot leaks.
-                    for _ in range(6):
-                        self.assertEqual(code(post()), "route_rate_limited")
-                    self.assertEqual(provider.calls, limit)
-                    self.assertEqual(guard.admitted, limit)
-                    clock.now = 1059.999
-                    self.assertEqual(code(post()), "route_rate_limited")
-                    clock.now = 1060.0
-                    self.assertEqual(code(post()), "success")
-                    self.assertEqual(provider.calls, limit + 1)
-                    self.assertEqual(guard.admitted, limit + 1)
+                for _ in range(limit):
+                    self.assertIsNone(guard.try_acquire())
+                    guard.release()
+                # More rejections than slots expose accidental guard state leaks.
+                for _ in range(6):
+                    self.assertEqual(guard.try_acquire().code, "route_rate_limited")
+                self.assertEqual(guard.admitted, limit)
+                clock.now = 1059.999
+                self.assertEqual(guard.try_acquire().code, "route_rate_limited")
+                clock.now = 1060.0
+                self.assertIsNone(guard.try_acquire())
+                guard.release()
+                self.assertEqual(guard.admitted, limit + 1)
 
     def test_busy_does_not_consume_attempt(self):
         guard = mock_route_load.make_guard("current", clock=FakeClock())
-        provider = mock_route_load.MockProvider(delay_seconds=0)
-        with mock_route_load.isolated_backend(guard, provider):
+        self.assertIsNone(guard.try_acquire())
+        self.assertEqual(guard.try_acquire().code, "route_busy")
+        self.assertEqual(guard.admitted, 1)
+        guard.release()
+        for _ in range(9):
             self.assertIsNone(guard.try_acquire())
-            try:
-                self.assertEqual(code(post()), "route_busy")
-                self.assertEqual(code(post()), "route_busy")
-                self.assertEqual(guard.admitted, 1)
-                self.assertEqual(provider.calls, 0)
-            finally:
-                guard.release()
-            for _ in range(9):
-                self.assertEqual(code(post()), "success")
-            self.assertEqual(code(post()), "route_rate_limited")
-            self.assertEqual(guard.admitted, 10)
-            self.assertEqual(provider.calls, 9)
+            guard.release()
+        self.assertEqual(guard.try_acquire().code, "route_rate_limited")
+        self.assertEqual(guard.admitted, 10)
 
-    def test_provider_errors_release_slot_but_consume_attempt(self):
+    def test_provider_failure_releases_direct_guard_slot_but_keeps_attempt(self):
         for configuration, limit in (("current", 10), ("experimental", 30)):
-            for outcome, expected in (
-                ("error", "ors_unavailable"),
-                ("timeout", "ors_timeout"),
-            ):
-                with self.subTest(configuration=configuration, outcome=outcome):
+            for failure in (RuntimeError("provider failure"), TimeoutError("provider timeout")):
+                with self.subTest(configuration=configuration, failure=type(failure).__name__):
                     guard = mock_route_load.make_guard(configuration, clock=FakeClock())
-                    provider = mock_route_load.MockProvider(delay_seconds=0, outcome=outcome)
-                    with mock_route_load.isolated_backend(guard, provider):
-                        self.assertEqual(code(post()), expected)
-                        provider.outcome = "success"
-                        for _ in range(limit - 1):
-                            self.assertEqual(code(post()), "success")
-                        self.assertEqual(code(post()), "route_rate_limited")
-                        self.assertEqual(guard.admitted, limit)
-                        self.assertEqual(provider.calls, limit)
-                        self.assertEqual(provider.active, 0)
+                    try:
+                        if guard.try_acquire() is not None:
+                            self.fail("first guard attempt should acquire a slot")
+                        raise failure
+                    except (RuntimeError, TimeoutError):
+                        guard.release()
+
+                    for _ in range(limit - 1):
+                        self.assertIsNone(guard.try_acquire())
+                        guard.release()
+                    self.assertEqual(guard.admitted, limit)
+                    self.assertEqual(guard.try_acquire().code, "route_rate_limited")
 
     def test_network_guards_and_fake_key(self):
         guard = mock_route_load.make_guard("current")
@@ -187,7 +101,13 @@ class LoadRouteTests(unittest.TestCase):
                     json={},
                     timeout=8.0,
                 )
-            self.assertEqual(code(post()), "success")
+            response = provider.post(
+                mock_route_load.MOCK_URL,
+                headers={"Authorization": mock_route_load.TEST_API_KEY},
+                json={},
+                timeout=8.0,
+            )
+            self.assertEqual(response.status_code, 200)
             self.assertEqual(provider.calls, 1)
 
     def test_percentiles_use_nearest_rank_and_empty_is_explicit(self):

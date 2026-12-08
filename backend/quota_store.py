@@ -20,6 +20,10 @@ class JournalNotFound(QuotaStoreError):
     """The pre-created journal blob does not exist."""
 
 
+class InvalidJournalError(QuotaStoreError):
+    """The existing journal is malformed and must not be replaced."""
+
+
 class ConditionalWriteConflict(Exception):
     """A confirmed HTTP 412; the conditional write was not applied."""
 
