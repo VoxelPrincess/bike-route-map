@@ -20,10 +20,16 @@ The first three controls are the immediate constraints for a visitor or burst;
 this is not a forecast of real traffic. Five, ten and fifteen slots are test
 candidates. One slot remains the temporary integration default.
 
+Listed test clients have a separate browser allowance: by default, 30 reservations
+per rolling 24 hours instead of 3. Their reservations still consume the shared
+1,500 allowance; slot, ORS minute and Blob-check limits remain unchanged.
+
 Defaults are defined in [quota_accounting.py](../backend/quota_accounting.py).
-Limits and slots can be injected through Python constructors; the endpoint does
-not read environment overrides for them. Process limits reset on restart and
-multiply with workers/replicas. They are not global spending caps.
+Limits and slots can be injected through Python constructors. Environment
+overrides are supported only for the test-client list and its browser allowance
+(see Configuration below); other limits and slots are not read from environment
+variables. Process limits reset on restart and multiply with workers/replicas.
+They are not global spending caps.
 
 The intended 500-attempt provider reserve is not a separate application counter
 or a guaranteed remaining ORS balance. Calls outside this journal are not counted.
@@ -132,6 +138,11 @@ including fragments. Log retention and email alerts are unchanged.
 | `AZURE_STORAGE_CONNECTION_STRING` | Server-side storage credential; never expose or commit it |
 | `ROUTE_QUOTA_CONTAINER` | `route-quota` |
 | `ROUTE_QUOTA_BLOB` | `journal.json` |
+| `ROUTE_TEST_CLIENT_IDS` | Comma-separated UUIDs, normalized by the backend; empty by default (no exceptions). Invalid entries are ignored. |
+| `ROUTE_TEST_BROWSER_LIMIT` | Positive integer; default `30` reservations per rolling 24 h for listed clients |
+
+Test-client settings are server-side only. Keep actual UUIDs out of committed
+files and frontend configuration.
 
 Missing storage configuration fails closed. Keep the legacy `/analyze-surface`
 endpoint disabled in public deployment; this quota accounting covers `/api/v1/route`.
