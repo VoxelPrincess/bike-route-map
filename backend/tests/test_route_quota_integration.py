@@ -4,12 +4,16 @@ import logging
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from uuid import uuid4
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+
+from azure.storage.blob.aio import StorageStreamDownloader
 
 import main
 from quota_accounting import PersistentQuotaAccountant, ProcessAdmission
 from quota_store import (
+    AzureBlobQuotaStore,
     ConditionalWriteConflict,
     JournalNotFound,
     JournalSnapshot,
@@ -365,6 +369,90 @@ class RouteQuotaIntegrationTests(RouteApiTestCase):
         permit = admission.try_reserve(CLIENT_C)
         permit.release_slot()
         fetch.assert_not_called()
+
+    def test_deadline_cancels_real_downloader_chunk_through_endpoint(self):
+        async def exercise():
+            started = asyncio.Event()
+            cancelled = asyncio.Event()
+            active_tasks = []
+            delivered = []
+
+            async def hanging_download(**kwargs):
+                active_tasks.append(asyncio.current_task())
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+
+            network = SimpleNamespace(download=AsyncMock(side_effect=hanging_download))
+            downloader = StorageStreamDownloader(
+                clients=SimpleNamespace(blob=network),
+                config=SimpleNamespace(max_chunk_get_size=4),
+            )
+            downloader.size = 12
+            downloader._current_content = b"init"
+            downloader._raw_download_offset = 4
+            downloader.properties = SimpleNamespace(etag='"version-1"')
+            original_chunks = downloader.chunks
+
+            async def observe_chunks():
+                async for chunk in original_chunks():
+                    delivered.append(chunk)
+                    yield chunk
+
+            async def download_blob(**kwargs):
+                downloader._request_options["connection_timeout"] = kwargs["connection_timeout"]
+                downloader._request_options["read_timeout"] = kwargs["read_timeout"]
+                return downloader
+
+            client = SimpleNamespace(
+                download_blob=AsyncMock(side_effect=download_blob),
+                upload_blob=AsyncMock(),
+            )
+            admission = ProcessAdmission(monotonic_clock=self.clock)
+            accountant = PersistentQuotaAccountant(
+                AzureBlobQuotaStore(client),
+                admission=admission,
+                operation_deadline_seconds=0.03,
+                utc_clock=lambda: self.now,
+            )
+            with patch.object(main, "quota_accountant", accountant), \
+                    patch.object(downloader, "chunks", side_effect=observe_chunks), \
+                    patch.object(main, "fetch_ors_route") as fetch:
+                response = await _post_json(
+                    "/api/v1/route",
+                    {"start": [24.9, 60.1], "end": [24.92, 60.12]},
+                    client_id=CLIENT_B,
+                )
+
+            self.assert_error(response, 503, "quota_store_unavailable")
+            self.assertEqual(delivered, [b"init"])
+            self.assertTrue(started.is_set())
+            self.assertTrue(cancelled.is_set())
+            client.download_blob.assert_awaited_once()
+            network.download.assert_awaited_once()
+            initial_options = client.download_blob.await_args.kwargs
+            self.assertGreater(initial_options["connection_timeout"], 0)
+            self.assertLessEqual(initial_options["connection_timeout"], 0.03)
+            self.assertEqual(
+                network.download.await_args.kwargs["connection_timeout"],
+                initial_options["connection_timeout"],
+            )
+            self.assertEqual(
+                network.download.await_args.kwargs["read_timeout"],
+                initial_options["read_timeout"],
+            )
+            self.assertEqual(len(active_tasks), 1)
+            self.assertTrue(active_tasks[0].done())
+            client.upload_blob.assert_not_awaited()
+            fetch.assert_not_called()
+            self.assertEqual(admission.counts, (0, 1))
+            permit = admission.try_reserve(CLIENT_C)
+            permit.release_slot()
+
+        asyncio.run(exercise())
 
     def test_provider_error_keeps_reservation_and_releases_slot(self):
         from ors_route_service import ORSTimeoutError

@@ -73,9 +73,11 @@ class AzureBlobQuotaStore:
     async def read(self, *, timeout: float) -> JournalSnapshot:
         try:
             downloader = await self._client.download_blob(
-                timeout=max(1, math.ceil(timeout))
+                timeout=max(1, math.ceil(timeout)),
+                connection_timeout=timeout,
+                read_timeout=timeout,
             )
-            body = await downloader.readall()
+            body = b"".join([chunk async for chunk in downloader.chunks()])
             properties = downloader.properties
             etag = (
                 properties.get("etag")
@@ -100,6 +102,8 @@ class AzureBlobQuotaStore:
                 etag=etag,
                 match_condition=MatchConditions.IfNotModified,
                 timeout=max(1, math.ceil(timeout)),
+                connection_timeout=timeout,
+                read_timeout=timeout,
             )
         except HttpResponseError as exc:
             if exc.status_code == 412:
