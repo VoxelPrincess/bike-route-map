@@ -10,7 +10,16 @@ from ors_route_service import ORSBadResponseError
 from route_test_support import RouteApiTestCase
 
 
-def _build_scope(path: str):
+TEST_CLIENT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+
+def _build_scope(path: str, *, client_id=TEST_CLIENT_ID):
+    headers = [
+        (b"content-type", b"application/json"),
+        (b"origin", b"http://localhost:5173"),
+    ]
+    if client_id is not None:
+        headers.append((b"x-route-client", client_id.encode()))
     return {
         "type": "http",
         "asgi": {"version": "3.0"},
@@ -20,22 +29,19 @@ def _build_scope(path: str):
         "path": path,
         "raw_path": path.encode(),
         "query_string": b"",
-        "headers": [
-            (b"content-type", b"application/json"),
-            (b"origin", b"http://localhost:5173"),
-        ],
+        "headers": headers,
         "server": ("localhost", 8000),
         "client": ("127.0.0.1", 12345),
         "root_path": "",
     }
 
 
-async def _post_json(path: str, payload):
+async def _post_json(path: str, payload, *, client_id=TEST_CLIENT_ID):
     body = json.dumps(payload).encode()
-    return await _post_raw(path, body)
+    return await _post_raw(path, body, client_id=client_id)
 
 
-async def _post_raw(path: str, body: bytes):
+async def _post_raw(path: str, body: bytes, *, client_id=TEST_CLIENT_ID):
     messages = []
 
     async def receive():
@@ -44,7 +50,7 @@ async def _post_raw(path: str, body: bytes):
     async def send(message):
         messages.append(message)
 
-    await main.app(_build_scope(path), receive, send)
+    await main.app(_build_scope(path, client_id=client_id), receive, send)
     start = next(m for m in messages if m["type"] == "http.response.start")
     content = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
     return start, json.loads(content)

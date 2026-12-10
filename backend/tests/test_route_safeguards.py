@@ -15,18 +15,20 @@ from route_test_support import (
     TEST_API_KEY, VALID_ORS_PAYLOAD, FakeClock, RouteApiTestCase, header,
 )
 from test_ors_route_service import FakeResponse
-from test_route_endpoint_contract import _post_json
+from test_route_endpoint_contract import TEST_CLIENT_ID, _post_json
 
 REQUEST = {"start": [24.941, 60.1709], "end": [24.962, 60.2049]}
 UNSAFE_LOG_FRAGMENTS = (TEST_API_KEY, "24.941", "60.1709", "24.962", "60.2049", "Authorization")
 
 
 class RouteSafeguardTests(RouteApiTestCase):
-    def post(self):
-        return asyncio.run(_post_json("/api/v1/route", REQUEST))
+    def post(self, client_id=TEST_CLIENT_ID):
+        return asyncio.run(
+            _post_json("/api/v1/route", REQUEST, client_id=client_id)
+        )
 
     def post_rejected(self, code):
-        with self.assertLogs("main", level="WARNING") as captured:
+        with self.assertLogs("uvicorn.error", level="INFO") as captured:
             result = self.post()
         output = "\n".join(captured.output)
         self.assertIn(code, output)
@@ -134,53 +136,51 @@ class RouteSafeguardTests(RouteApiTestCase):
         self.assertEqual(self.post()[0]["status"], 200)  # slot was released
         self.assertEqual(fetch.call_count, 2)
 
-    def test_tenth_attempt_allowed_eleventh_limited_then_window_slides(self):
-        with patch.object(main, "fetch_ors_route", return_value=VALID_ORS_PAYLOAD) as fetch:
-            for i in range(10):
-                self.clock.now = 1000.0 + i
-                self.assertEqual(self.post()[0]["status"], 200)
+    def test_tenth_guard_attempt_allowed_eleventh_limited_then_window_slides(self):
+        guard = RouteGuard(clock=self.clock)
+        for index in range(10):
+            self.clock.now = 1000.0 + index
+            self.assertIsNone(guard.try_acquire())
+            guard.release()
 
-            self.clock.now = 1010.0
-            self.assert_rejection(
-                self.post_rejected("route_rate_limited"), 429, "route_rate_limited", "50")
-            self.assertEqual(fetch.call_count, 10)
+        self.clock.now = 1010.0
+        rejection = guard.try_acquire()
+        self.assertEqual(rejection.code, "route_rate_limited")
+        self.assertEqual(rejection.retry_after, 50)
 
-            self.clock.now = 1059.5
-            self.assert_rejection(
-                self.post_rejected("route_rate_limited"), 429, "route_rate_limited", "1")
-            self.assertEqual(fetch.call_count, 10)
+        self.clock.now = 1059.5
+        rejection = guard.try_acquire()
+        self.assertEqual(rejection.code, "route_rate_limited")
+        self.assertEqual(rejection.retry_after, 1)
 
-            self.clock.now = 1060.0
-            self.assertEqual(self.post()[0]["status"], 200)
-            self.assertEqual(fetch.call_count, 11)
+        self.clock.now = 1060.0
+        self.assertIsNone(guard.try_acquire())
+        guard.release()
 
-    def test_disabled_and_not_configured_do_not_consume_allowance(self):
-        with patch.object(main, "fetch_ors_route", return_value=VALID_ORS_PAYLOAD) as fetch:
-            for _ in range(3):
-                with patch.dict(os.environ):
-                    os.environ.pop("ENABLE_ROUTE_API")
-                    self.assert_rejection(self.post_quiet(), 503, "routes_disabled")
-                with patch.dict(os.environ, {"ORS_API_KEY": ""}):
-                    self.assert_rejection(self.post_quiet(), 503, "ors_not_configured")
-            fetch.assert_not_called()
+    def test_disabled_and_not_configured_do_not_read_quota_store(self):
+        with patch.object(main, "fetch_ors_route") as fetch:
+            with patch.dict(os.environ):
+                os.environ.pop("ENABLE_ROUTE_API")
+                self.assert_rejection(self.post_quiet(), 503, "routes_disabled")
+            with patch.dict(os.environ, {"ORS_API_KEY": ""}):
+                self.assert_rejection(self.post_quiet(), 503, "ors_not_configured")
+        fetch.assert_not_called()
+        self.assertEqual(self.quota_store.read_calls, 0)
+        self.assertEqual(self.accountant.admission.counts, (0, 0))
 
-            for _ in range(10):
-                self.assertEqual(self.post()[0]["status"], 200)
-            self.assert_rejection(
-                self.post_rejected("route_rate_limited"), 429, "route_rate_limited", "60")
-            self.assertEqual(fetch.call_count, 10)
-
-    def test_busy_does_not_consume_allowance(self):
-        fetch, finish = self.start_blocked_request()  # attempt 1
+    def test_route_guard_busy_does_not_consume_attempt(self):
+        guard = RouteGuard(clock=self.clock)
+        self.assertIsNone(guard.try_acquire())
         for _ in range(3):
-            self.assert_rejection(self.post_rejected("route_busy"), 429, "route_busy", "1")
-        self.assertEqual(finish()[0]["status"], 200)
+            self.assertEqual(guard.try_acquire().code, "route_busy")
+        guard.release()
 
-        for _ in range(9):  # attempts 2..10
-            self.assertEqual(self.post()[0]["status"], 200)
-        self.assert_rejection(
-            self.post_rejected("route_rate_limited"), 429, "route_rate_limited", "60")
-        self.assertEqual(fetch.call_count, 10)
+        for _ in range(9):
+            self.assertIsNone(guard.try_acquire())
+            guard.release()
+        rejection = guard.try_acquire()
+        self.assertEqual(rejection.code, "route_rate_limited")
+        self.assertEqual(rejection.retry_after, 60)
 
     def test_slot_is_released_after_every_error_path(self):
         faults = [
@@ -193,16 +193,30 @@ class RouteSafeguardTests(RouteApiTestCase):
             (patch("ors_route_service.requests.post", side_effect=requests.ConnectionError()),
              503, "ors_unavailable"),
         ]
-        for fault, status, code in faults:
+        client_ids = (
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        )
+        next_client_ids = (
+            "11111111-1111-4111-8111-111111111111",
+            "22222222-2222-4222-8222-222222222222",
+            "33333333-3333-4333-8333-333333333333",
+            "44444444-4444-4444-8444-444444444444",
+        )
+        for (fault, status, code), client_id, next_client_id in zip(
+            faults, client_ids, next_client_ids
+        ):
             with self.subTest(code=code):
-                with fault, self.assertLogs("main", level="WARNING") as captured:
-                    response, body = self.post()
+                with fault, self.assertLogs("uvicorn.error", level="WARNING") as captured:
+                    response, body = self.post(client_id)
                 self.assertEqual(response["status"], status)
                 self.assertEqual(body["error"]["code"], code)
                 for fragment in UNSAFE_LOG_FRAGMENTS:
                     self.assertNotIn(fragment, "\n".join(captured.output))
                 with patch.object(main, "fetch_ors_route", return_value=VALID_ORS_PAYLOAD):
-                    self.assertEqual(self.post()[0]["status"], 200)  # not route_busy
+                    self.assertEqual(self.post(next_client_id)[0]["status"], 200)
                 self.clock.now += 61  # keep this test independent from the rate window
 
     def test_upstream_429_is_still_ors_rate_limited(self):

@@ -8,7 +8,7 @@ export default async function (context, req) {
 
   const res = await fetch("https://api.openrouteservice.org/v2/directions/cycling-regular/geojson", {
     method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: key }, // Убедитесь, что заголовок Authorization передаётся
+    headers: { "Content-Type": "application/json", Authorization: key },
     body: JSON.stringify(req.body),
   });
 

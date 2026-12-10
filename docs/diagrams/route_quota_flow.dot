@@ -1,0 +1,25 @@
+digraph RouteQuota {
+  graph [rankdir=TB, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.4];
+  node [shape=box, style="rounded,filled", fillcolor="#f6f8fa",
+        color="#8c959f", fontname="Helvetica", fontsize=12, margin="0.16,0.10"];
+  edge [color="#57606a", fontname="Helvetica", fontsize=10, arrowsize=0.7];
+
+  validate [label="Validate request + client UUID"];
+  local [label="Local admission\nslot -> ORS minute window -> Blob-check window"];
+  read [label="Read journal + ETag\ncheck public and browser budgets"];
+  write [label="Conditional write\nIf-Match", fillcolor="#ddf4ff"];
+  ors [label="One ORS call\nonly after confirmed write", fillcolor="#dafbe1"];
+  done [label="Return result\nrelease slot"];
+  reject [label="Return error; no ORS\nrelease any held slot", fillcolor="#fff1e5"];
+
+  validate -> local [label="valid"];
+  validate -> reject [label="invalid / disabled", style=dashed];
+  local -> read [label="admitted"];
+  local -> reject [label="busy / local limit", style=dashed];
+  read -> write [label="both budgets available"];
+  read -> reject [label="quota / read failure", style=dashed];
+  write -> read [label="412 conflict (attempt 1 or 2)\nre-read and retry", constraint=false];
+  write -> reject [label="third 412 / ambiguous write outcome", style=dashed];
+  write -> ors [label="confirmed"];
+  ors -> done [label="success / error / timeout"];
+}
