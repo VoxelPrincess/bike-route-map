@@ -251,6 +251,30 @@ class RouteQuotaIntegrationTests(RouteApiTestCase):
         self.assertIn("reservation_outcome=rejected", "\n".join(captured.output))
         fetch.assert_not_called()
 
+    def test_test_client_fourth_reservation_reaches_mock_ors(self):
+        self.quota_store.body = json.dumps({
+            "reservations": [
+                make_record(f"existing-{index}", TEST_CLIENT_ID, self.now)
+                for index in range(3)
+            ]
+        }).encode()
+        with patch.dict("os.environ", {
+            "ROUTE_TEST_CLIENT_IDS": f" {{{TEST_CLIENT_ID.upper()}}} ",
+            "ROUTE_TEST_BROWSER_LIMIT": "30",
+        }):
+            accountant = PersistentQuotaAccountant(
+                self.quota_store,
+                admission=ProcessAdmission(monotonic_clock=self.clock),
+                utc_clock=lambda: self.now,
+            )
+        with patch.object(main, "quota_accountant", accountant), \
+                patch.object(main, "fetch_ors_route", return_value=VALID_ORS_PAYLOAD) as fetch:
+            response, body = self.post(TEST_CLIENT_ID)
+        self.assertEqual(response["status"], 200)
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(len(self.quota_store.reservations()), 4)
+        fetch.assert_called_once()
+
     def test_public_budget_denial_and_later_retry_when_both_full(self):
         now = self.now
         rows = [

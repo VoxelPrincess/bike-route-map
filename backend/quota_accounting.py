@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -217,10 +218,24 @@ class PersistentQuotaAccountant:
             raise ValueError("daily limits must be at least one")
         if operation_deadline_seconds <= 0:
             raise ValueError("operation deadline must be positive")
+        try:
+            test_browser_limit = int(os.environ.get("ROUTE_TEST_BROWSER_LIMIT", "30"))
+        except ValueError as exc:
+            raise ValueError("ROUTE_TEST_BROWSER_LIMIT must be a positive integer") from exc
+        if test_browser_limit < 1:
+            raise ValueError("ROUTE_TEST_BROWSER_LIMIT must be a positive integer")
+        test_client_ids = set()
+        for value in os.environ.get("ROUTE_TEST_CLIENT_IDS", "").split(","):
+            try:
+                test_client_ids.add(normalize_client_id(value))
+            except InvalidClientId:
+                continue
         self._store = store
         self.admission = admission or ProcessAdmission()
         self.public_limit = public_limit
         self.browser_limit = browser_limit
+        self.test_browser_limit = test_browser_limit
+        self.test_client_ids = frozenset(test_client_ids)
         self.operation_deadline_seconds = operation_deadline_seconds
         self._utc_clock = utc_clock
 
@@ -408,7 +423,10 @@ class PersistentQuotaAccountant:
     ) -> None:
         public_full = len(records) >= self.public_limit
         client_records = [record for record in records if record["client_id"] == client_id]
-        browser_full = len(client_records) >= self.browser_limit
+        browser_limit = (
+            self.test_browser_limit if client_id in self.test_client_ids else self.browser_limit
+        )
+        browser_full = len(client_records) >= browser_limit
         if not public_full and not browser_full:
             return
 

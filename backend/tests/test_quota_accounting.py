@@ -4,6 +4,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 from quota_accounting import (
     DEFAULT_OPERATION_DEADLINE_SECONDS,
@@ -104,6 +105,83 @@ class QuotaAccountingTests(unittest.IsolatedAsyncioTestCase):
             utc_clock=self.utc_clock,
             **kwargs,
         )
+
+    async def test_test_client_can_reserve_thirty_then_is_limited(self):
+        clock = FakeMonotonic()
+        store = InMemoryJournal()
+        test_client = "abcdefab-cdef-4abc-8def-abcdefabcdef"
+        with patch.dict("os.environ", {
+            "ROUTE_TEST_CLIENT_IDS": f" {{{test_client.upper()}}} ,invalid",
+            "ROUTE_TEST_BROWSER_LIMIT": "30",
+        }):
+            accountant = self.make_accountant(
+                store, admission=ProcessAdmission(monotonic_clock=clock)
+            )
+        for index in range(30):
+            permit = await accountant.reserve(test_client)
+            permit.release_slot()
+            clock.value += 61
+            self.assertEqual(len(store.records()), index + 1)
+        with self.assertRaises(QuotaRejected) as caught:
+            await accountant.reserve(test_client)
+        self.assertEqual(caught.exception.code, "browser_quota_exhausted")
+        self.assertEqual(store.write_calls, 30)
+
+    async def test_non_test_client_and_empty_list_keep_default_limit(self):
+        for client_list in (CLIENT_A, "", "invalid"):
+            with self.subTest(client_list=client_list):
+                store = InMemoryJournal([
+                    make_record(f"existing-{index}", CLIENT_B, self.now)
+                    for index in range(3)
+                ])
+                with patch.dict("os.environ", {
+                    "ROUTE_TEST_CLIENT_IDS": client_list,
+                    "ROUTE_TEST_BROWSER_LIMIT": "30",
+                }):
+                    accountant = self.make_accountant(store)
+                with self.assertRaises(QuotaRejected) as caught:
+                    await accountant.reserve(CLIENT_B)
+                self.assertEqual(caught.exception.code, "browser_quota_exhausted")
+                self.assertEqual(store.write_calls, 0)
+
+    async def test_test_client_still_obeys_public_budget(self):
+        store = InMemoryJournal([
+            make_record(f"existing-{index}", CLIENT_B, self.now)
+            for index in range(1500)
+        ])
+        with patch.dict("os.environ", {"ROUTE_TEST_CLIENT_IDS": CLIENT_A}):
+            accountant = self.make_accountant(store)
+        with self.assertRaises(QuotaRejected) as caught:
+            await accountant.reserve(CLIENT_A)
+        self.assertEqual(caught.exception.code, "public_quota_exhausted")
+        self.assertEqual(store.write_calls, 0)
+        self.assertEqual(len(store.records()), 1500)
+
+    def test_test_browser_limit_must_be_positive_integer(self):
+        for value in ("", "not-a-number", "0", "-1", "1.5"):
+            with self.subTest(value=value), patch.dict(
+                "os.environ", {"ROUTE_TEST_BROWSER_LIMIT": value}
+            ):
+                with self.assertRaisesRegex(ValueError, "ROUTE_TEST_BROWSER_LIMIT"):
+                    self.make_accountant()
+
+    async def test_test_browser_limit_defaults_to_thirty_and_is_configurable(self):
+        for configured_limit in (None, "5"):
+            with self.subTest(configured_limit=configured_limit):
+                settings = {"ROUTE_TEST_CLIENT_IDS": CLIENT_A}
+                if configured_limit is not None:
+                    settings["ROUTE_TEST_BROWSER_LIMIT"] = configured_limit
+                limit = 30 if configured_limit is None else int(configured_limit)
+                store = InMemoryJournal([
+                    make_record(f"existing-{index}", CLIENT_A, self.now)
+                    for index in range(limit)
+                ])
+                with patch.dict("os.environ", settings, clear=True):
+                    accountant = self.make_accountant(store)
+                with self.assertRaises(QuotaRejected) as caught:
+                    await accountant.reserve(CLIENT_A)
+                self.assertEqual(caught.exception.code, "browser_quota_exhausted")
+                self.assertEqual(store.write_calls, 0)
 
     async def test_default_is_one_slot_and_uuid_normalization_is_stable(self):
         admission = ProcessAdmission()
