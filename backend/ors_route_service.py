@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-import os
-from typing import Any, Dict, Tuple
+import logging
 import math
+import os
+import time
+from typing import Any, Dict, Tuple
+from uuid import uuid4
 
 import requests
 
@@ -12,6 +15,7 @@ import requests
 # https://ask.openrouteservice.org/t/deprecating-api-openrouteservice-org-in-favour-of-api-heigit-org/7912/
 ORS_BASE_URL = "https://api.heigit.org/openrouteservice/v2"
 ORS_TIMEOUT_SECONDS = 8.0
+ors_call_logger = logging.getLogger("uvicorn.error")
 
 
 class ORSError(Exception):
@@ -94,19 +98,45 @@ def fetch_ors_route(*, start: Tuple[float, float], end: Tuple[float, float], pro
         "extra_info": ["surface"],
     }
 
+    call_id = str(uuid4())
+    http_status = "none"
+    outcome = "error"
+    ors_call_logger.info("[ors-call] event=start call_id=%s", call_id)
+    # Capture both HTTP boundaries before logging or classifying the result.
+    http_started_at = time.monotonic()
     try:
-        response = requests.post(
-            url,
-            headers={"Authorization": api_key, "Content-Type": "application/json"},
-            json=body,
-            timeout=ORS_TIMEOUT_SECONDS,
-        )
+        try:
+            response = requests.post(
+                url,
+                headers={"Authorization": api_key, "Content-Type": "application/json"},
+                json=body,
+                timeout=ORS_TIMEOUT_SECONDS,
+            )
+        finally:
+            http_ended_at = time.monotonic()
+        http_status = str(response.status_code)
+        outcome = "response"
     except requests.Timeout as exc:
+        outcome = "timeout"
         raise ORSTimeoutError() from exc
     except requests.ConnectionError as exc:
+        outcome = "connection_error"
         raise ORSConnectionError() from exc
     except requests.RequestException as exc:
+        outcome = "request_error"
         raise ORSConnectionError() from exc
+    finally:
+        ors_call_logger.info(
+            "[ors-call] event=end call_id=%s outcome=%s http_status=%s "
+            "http_started_monotonic_seconds=%.9f "
+            "http_ended_monotonic_seconds=%.9f duration_seconds=%.9f",
+            call_id,
+            outcome,
+            http_status,
+            http_started_at,
+            http_ended_at,
+            http_ended_at - http_started_at,
+        )
 
     payload = None
     try:
