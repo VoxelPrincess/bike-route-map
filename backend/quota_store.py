@@ -8,8 +8,7 @@ from typing import Protocol
 
 from azure.core import MatchConditions
 from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
-from azure.storage.blob import ExponentialRetry
-from azure.storage.blob.aio import BlobClient
+from azure.storage.blob.aio import BlobClient, ExponentialRetry
 
 
 class QuotaStoreError(Exception):
