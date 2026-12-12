@@ -4,7 +4,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from azure.core import MatchConditions
-from azure.core.exceptions import HttpResponseError
+from azure.core.exceptions import HttpResponseError, ServiceRequestError
+from azure.core.pipeline.transport import AioHttpTransport
 
 from quota_accounting import PersistentQuotaAccountant, ProcessAdmission, QuotaRejected
 from quota_store import (
@@ -218,6 +219,22 @@ class AzureBlobQuotaStoreTests(unittest.IsolatedAsyncioTestCase):
             blob_name="journal.json",
             retry_policy=retry.return_value,
         )
+
+    async def test_factory_read_awaits_sdk_transport_without_retrying(self):
+        store = AzureBlobQuotaStore.from_connection_string(
+            "DefaultEndpointsProtocol=https;AccountName=quotatest;"
+            "AccountKey=a2V5;EndpointSuffix=core.windows.net",
+            container_name="route-quota",
+            blob_name="journal.json",
+        )
+        self.addAsyncCleanup(store.close)
+        transport_error = ServiceRequestError("simulated connection failure")
+        with patch.object(AioHttpTransport, "send", side_effect=transport_error) as send:
+            with self.assertRaises(QuotaStoreError) as caught:
+                await store.read(timeout=1.0)
+
+        send.assert_awaited_once()
+        self.assertIs(caught.exception.__cause__, transport_error)
 
 
 if __name__ == "__main__":
