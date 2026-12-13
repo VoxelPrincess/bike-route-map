@@ -155,7 +155,7 @@ class LimitLogAggregator:
             "[route-quota] request_id=%s code=%s http_status=%s "
             "retry_after_seconds=%s duration_seconds=%s "
             "conditional_write_conflicts=%s ors_call_started=%s "
-            "reservation_outcome=%s",
+            "reservation_outcome=%s lock_wait_ms=%s reservation_ms=%s",
             fields["request_id"],
             fields["code"],
             fields["http_status"],
@@ -164,6 +164,8 @@ class LimitLogAggregator:
             fields["conditional_write_conflicts"],
             fields["ors_call_started"],
             fields["reservation_outcome"],
+            fields["lock_wait_ms"],
+            fields["reservation_ms"],
         )
 
 
@@ -181,6 +183,8 @@ def _log_route_event(
     ors_call_started: bool,
     reservation_outcome: str,
     failure_kind: Optional[str] = None,
+    lock_wait_ms: Optional[float] = None,
+    reservation_ms: Optional[float] = None,
 ) -> None:
     fields: dict[str, object] = {
         "request_id": request_id,
@@ -191,6 +195,8 @@ def _log_route_event(
         "conditional_write_conflicts": conditional_write_conflicts,
         "ors_call_started": ors_call_started,
         "reservation_outcome": reservation_outcome,
+        "lock_wait_ms": lock_wait_ms,
+        "reservation_ms": reservation_ms,
     }
     if code in EXPECTED_LIMIT_CODES or code == "client_id_required":
         limit_log_aggregator.record(code, fields)
@@ -199,7 +205,7 @@ def _log_route_event(
             "[route-quota] request_id=%s code=%s http_status=%s "
             "retry_after_seconds=%s duration_seconds=%s "
             "conditional_write_conflicts=%s ors_call_started=%s "
-            "reservation_outcome=%s",
+            "reservation_outcome=%s lock_wait_ms=%s reservation_ms=%s",
             *fields.values(),
         )
     elif failure_kind in {"journal_corrupt", "unexpected"}:
@@ -207,7 +213,7 @@ def _log_route_event(
             "[route-quota] request_id=%s code=%s http_status=%s "
             "retry_after_seconds=%s duration_seconds=%s "
             "conditional_write_conflicts=%s ors_call_started=%s "
-            "reservation_outcome=%s failure_kind=%s",
+            "reservation_outcome=%s lock_wait_ms=%s reservation_ms=%s failure_kind=%s",
             *fields.values(),
             failure_kind,
         )
@@ -216,7 +222,7 @@ def _log_route_event(
             "[route-quota] request_id=%s code=%s http_status=%s "
             "retry_after_seconds=%s duration_seconds=%s "
             "conditional_write_conflicts=%s ors_call_started=%s "
-            "reservation_outcome=%s%s",
+            "reservation_outcome=%s lock_wait_ms=%s reservation_ms=%s%s",
             *fields.values(),
             f" failure_kind={failure_kind}" if failure_kind else "",
         )
@@ -472,6 +478,8 @@ async def route_with_surface(data: RouteRequest, request: Request):
             conditional_write_conflicts=exc.conditional_write_conflicts,
             ors_call_started=False,
             reservation_outcome=exc.reservation_outcome,
+            lock_wait_ms=exc.lock_wait_ms,
+            reservation_ms=exc.reservation_ms,
             failure_kind=exc.failure_kind,
         )
         return _route_rejection(
@@ -506,6 +514,8 @@ async def route_with_surface(data: RouteRequest, request: Request):
             conditional_write_conflicts=permit.conditional_write_conflicts,
             ors_call_started=True,
             reservation_outcome=permit.reservation_outcome,
+            lock_wait_ms=permit.lock_wait_ms,
+            reservation_ms=permit.reservation_ms,
         )
         return _route_envelope(
             status="ok",
@@ -523,6 +533,8 @@ async def route_with_surface(data: RouteRequest, request: Request):
             conditional_write_conflicts=permit.conditional_write_conflicts,
             ors_call_started=ors_call_started,
             reservation_outcome=permit.reservation_outcome,
+            lock_wait_ms=permit.lock_wait_ms,
+            reservation_ms=permit.reservation_ms,
             failure_kind="surface",
         )
         return _route_envelope(
@@ -544,6 +556,8 @@ async def route_with_surface(data: RouteRequest, request: Request):
             conditional_write_conflicts=permit.conditional_write_conflicts,
             ors_call_started=ors_call_started,
             reservation_outcome=permit.reservation_outcome,
+            lock_wait_ms=permit.lock_wait_ms,
+            reservation_ms=permit.reservation_ms,
             failure_kind="ors",
         )
         return JSONResponse(
@@ -565,6 +579,8 @@ async def route_with_surface(data: RouteRequest, request: Request):
             conditional_write_conflicts=permit.conditional_write_conflicts,
             ors_call_started=ors_call_started,
             reservation_outcome=permit.reservation_outcome,
+            lock_wait_ms=permit.lock_wait_ms,
+            reservation_ms=permit.reservation_ms,
             failure_kind="unexpected",
         )
         return JSONResponse(
