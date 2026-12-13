@@ -518,6 +518,7 @@ class RouteQuotaIntegrationTests(RouteApiTestCase):
         first_record = captured.records[0].getMessage()
         summary_record = captured.records[1].getMessage()
         self.assertIn("request_id=", first_record)
+        self.assertIn("lock_wait_ms=None reservation_ms=None", first_record)
         self.assertIn("summary code=route_busy", summary_record)
         self.assertNotIn("request_id", summary_record)
         self.assertIn("interval_seconds=10.0", summary_record)
@@ -567,6 +568,9 @@ class RouteQuotaIntegrationTests(RouteApiTestCase):
         )
         output = "\n".join(captured.output)
         self.assertIn("conditional_write_conflicts=2", output)
+        fields = dict(word.split("=", 1) for word in captured.records[0].getMessage().split()[1:])
+        self.assertGreaterEqual(float(fields["lock_wait_ms"]), 0)
+        self.assertGreaterEqual(float(fields["reservation_ms"]), float(fields["lock_wait_ms"]))
         self.assertIn("reservation_outcome=confirmed", output)
 
     def test_missing_storage_connection_does_not_break_startup_or_call_network(self):

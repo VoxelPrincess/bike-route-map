@@ -57,6 +57,8 @@ class QuotaRejected(Exception):
         self.conditional_write_conflicts = conditional_write_conflicts
         self.reservation_outcome = reservation_outcome
         self.failure_kind = failure_kind
+        self.lock_wait_ms: Optional[float] = None
+        self.reservation_ms: Optional[float] = None
 
 
 class InvalidClientId(QuotaRejected):
@@ -87,6 +89,8 @@ class ProcessReservation:
     _owner: "ProcessAdmission" = field(repr=False)
     conditional_write_conflicts: int = 0
     reservation_outcome: str = "confirmed"
+    lock_wait_ms: Optional[float] = None
+    reservation_ms: Optional[float] = None
     _released: bool = field(default=False, init=False, repr=False)
 
     def release_slot(self) -> None:
@@ -198,6 +202,7 @@ class ProcessAdmission:
 class _WriteState:
     in_flight: bool = False
     confirmed: bool = False
+    lock_acquired_at: Optional[float] = None
     conditional_write_conflicts: int = 0
 
 
@@ -231,6 +236,7 @@ class PersistentQuotaAccountant:
             except InvalidClientId:
                 continue
         self._store = store
+        self._reservation_lock = asyncio.Lock()
         self.admission = admission or ProcessAdmission()
         self.public_limit = public_limit
         self.browser_limit = browser_limit
@@ -242,24 +248,30 @@ class PersistentQuotaAccountant:
     async def reserve(self, client_id: str) -> ProcessReservation:
         permit = self.admission.try_reserve(client_id)
         state = _WriteState()
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        deadline = started_at + self.operation_deadline_seconds
+        rejection: Optional[QuotaRejected] = None
         try:
             await asyncio.wait_for(
-                self._reserve_daily(permit, state),
-                timeout=self.operation_deadline_seconds,
+                self._reserve_with_lock(permit, state, deadline),
+                timeout=max(0.0, deadline - loop.time()),
             )
         except asyncio.TimeoutError as exc:
             self._finish_failed_reservation(permit, state)
             outcome = "unknown" if state.in_flight else "rejected"
-            raise QuotaRejected(
+            rejection = QuotaRejected(
                 "quota_store_unavailable",
                 conditional_write_conflicts=state.conditional_write_conflicts,
                 reservation_outcome=outcome,
                 failure_kind="ambiguous_write" if state.in_flight else "deadline",
-            ) from exc
+            )
+            raise rejection from exc
         except asyncio.CancelledError:
             self._finish_failed_reservation(permit, state)
             raise
         except QuotaRejected as exc:
+            rejection = exc
             self._finish_failed_reservation(permit, state)
             if exc.reservation_outcome == "not_attempted":
                 exc.reservation_outcome = "unknown" if state.in_flight else "rejected"
@@ -276,12 +288,22 @@ class PersistentQuotaAccountant:
                 if state.in_flight
                 else "storage"
             )
-            raise QuotaRejected(
+            rejection = QuotaRejected(
                 "quota_store_unavailable",
                 conditional_write_conflicts=state.conditional_write_conflicts,
                 reservation_outcome="unknown" if state.in_flight else "rejected",
                 failure_kind=failure_kind,
-            ) from exc
+            )
+            raise rejection from exc
+        finally:
+            ended_at = loop.time()
+            acquired_at = state.lock_acquired_at
+            wait_ended_at = ended_at if acquired_at is None else acquired_at
+            permit.lock_wait_ms = round((wait_ended_at - started_at) * 1000, 3)
+            permit.reservation_ms = round((ended_at - started_at) * 1000, 3)
+            if rejection is not None:
+                rejection.lock_wait_ms = permit.lock_wait_ms
+                rejection.reservation_ms = permit.reservation_ms
         permit.conditional_write_conflicts = state.conditional_write_conflicts
         permit.reservation_outcome = "confirmed"
         return permit
@@ -293,11 +315,17 @@ class PersistentQuotaAccountant:
             self.admission.rollback_attempt(permit.reservation_id)
         permit.release_slot()
 
+    async def _reserve_with_lock(
+        self, permit: ProcessReservation, state: _WriteState, deadline: float
+    ) -> None:
+        async with self._reservation_lock:
+            state.lock_acquired_at = asyncio.get_running_loop().time()
+            await self._reserve_daily(permit, state, deadline)
+
     async def _reserve_daily(
-        self, permit: ProcessReservation, state: _WriteState
+        self, permit: ProcessReservation, state: _WriteState, deadline: float
     ) -> None:
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.operation_deadline_seconds
 
         for write_number in range(1, MAX_CONDITIONAL_WRITES + 1):
             remaining = self._remaining(loop, deadline)
@@ -350,7 +378,9 @@ class PersistentQuotaAccountant:
                 state.in_flight = False
                 state.conditional_write_conflicts += 1
                 if write_number == MAX_CONDITIONAL_WRITES:
-                    raise QuotaRejected("quota_store_unavailable")
+                    raise QuotaRejected(
+                        "quota_store_unavailable", failure_kind="conflict_exhausted"
+                    )
                 continue
             state.in_flight = False
             state.confirmed = True

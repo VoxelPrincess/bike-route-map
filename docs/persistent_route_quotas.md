@@ -77,8 +77,12 @@ Rollback removes this request's minute mark by reservation ID. An already placed
 Blob-check mark is never refunded. Confirmed 412 retries share that mark and the
 same overall deadline. They do not retry ORS.
 
+The accountant holds a process-local `asyncio.Lock` during the journal read,
+quota check and conditional write. The lock is released before the route
+handler calls ORS. ETag checks still protect writes across accountants or replicas.
+
 `asyncio.wait_for` controls the overall deadline and cancels the reservation
-operation on expiry. The overall deadline includes `download_blob()`, complete
+operation on expiry. The deadline includes lock acquisition, `download_blob()`, complete
 body consumption through sequential `chunks()`, conditional writes and
 confirmed-412 retries. A read timeout does not replace this deadline.
 
@@ -126,7 +130,11 @@ failures are not aggregated. This does not suppress Uvicorn access logs.
 Individual events contain `request_id`, `code`, `http_status`,
 `retry_after_seconds`, `duration_seconds`, `conditional_write_conflicts`,
 `ors_call_started` and `reservation_outcome` (`confirmed`, `rejected`, `unknown`,
-`not_attempted`). `failure_kind` is included where applicable. A started ORS call
+`not_attempted`). `lock_wait_ms` measures elapsed time before the
+accountant acquires the lock. `reservation_ms` includes that wait and
+measures the complete reservation. If the lock wait times out, both fields
+cover that wait. Both are unset when admission rejects the request before
+reservation. `failure_kind` is included where applicable. A started ORS call
 does not prove provider receipt. Do not log keys, coordinates or browser UUIDs,
 including fragments. Log retention and email alerts are unchanged.
 

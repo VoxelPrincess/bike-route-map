@@ -422,7 +422,7 @@ class QuotaAccountingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.write_calls, 0)
             self.assertEqual(accountant.admission.counts, (0, 1))
 
-    async def test_concurrent_reservations_cannot_spend_the_same_public_slot(self):
+    async def test_separate_accountants_cannot_spend_the_same_public_slot(self):
         class FirstReadBarrierJournal(InMemoryJournal):
             def __init__(inner_self):
                 super().__init__()
@@ -444,9 +444,12 @@ class QuotaAccountingTests(unittest.IsolatedAsyncioTestCase):
         accountant = self.make_accountant(
             store, admission=admission, public_limit=1, browser_limit=3
         )
+        other_accountant = self.make_accountant(
+            store, public_limit=1, browser_limit=3
+        )
         results = await asyncio.gather(
             accountant.reserve(CLIENT_A),
-            accountant.reserve(CLIENT_B),
+            other_accountant.reserve(CLIENT_B),
             return_exceptions=True,
         )
 
@@ -459,6 +462,65 @@ class QuotaAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(store.write_calls, 2)
         for reservation in successful:
             reservation.release_slot()
+
+    async def test_same_accountant_serializes_reservations(self):
+        store = InMemoryJournal()
+        store.before_read = lambda: asyncio.sleep(0)
+        accountant = self.make_accountant(
+            store, admission=ProcessAdmission(slots=2)
+        )
+
+        first, second = await asyncio.gather(
+            accountant.reserve(CLIENT_A), accountant.reserve(CLIENT_B)
+        )
+        self.assertEqual((store.read_calls, store.write_calls), (2, 2))
+        self.assertEqual(first.conditional_write_conflicts, 0)
+        self.assertEqual(second.conditional_write_conflicts, 0)
+        self.assertEqual(
+            {record["reservation_id"] for record in store.records()},
+            {first.reservation_id, second.reservation_id},
+        )
+        first.release_slot()
+        second.release_slot()
+
+    async def test_cancelled_lock_wait_refunds_attempt_and_releases_slot(self):
+        store = InMemoryJournal()
+        admission = ProcessAdmission(slots=1, ors_attempt_limit=1)
+        accountant = self.make_accountant(store, admission=admission)
+
+        async with accountant._reservation_lock:
+            task = asyncio.create_task(accountant.reserve(CLIENT_A))
+            await asyncio.sleep(0)
+            self.assertEqual(admission.counts, (1, 1))
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual(admission.counts, (0, 1))
+            self.assertEqual((store.read_calls, store.write_calls), (0, 0))
+
+        next_permit = await accountant.reserve(CLIENT_B)
+        next_permit.release_slot()
+
+    async def test_lock_wait_uses_the_reservation_deadline(self):
+        store = InMemoryJournal()
+        admission = ProcessAdmission(slots=1, ors_attempt_limit=1)
+        accountant = self.make_accountant(
+            store, admission=admission, operation_deadline_seconds=0.03
+        )
+
+        async with accountant._reservation_lock:
+            with self.assertRaises(QuotaRejected) as caught:
+                await asyncio.wait_for(accountant.reserve(CLIENT_A), timeout=1)
+            self.assertEqual(caught.exception.code, "quota_store_unavailable")
+            self.assertEqual(caught.exception.failure_kind, "deadline")
+            self.assertEqual(caught.exception.reservation_outcome, "rejected")
+            self.assertGreater(caught.exception.lock_wait_ms, 0)
+            self.assertEqual(caught.exception.lock_wait_ms, caught.exception.reservation_ms)
+            self.assertEqual(admission.counts, (0, 1))
+            self.assertEqual((store.read_calls, store.write_calls), (0, 0))
+
+        next_permit = await accountant.reserve(CLIENT_B)
+        next_permit.release_slot()
 
     async def test_deadline_actually_cancels_hanging_read_and_rolls_back_attempt(self):
         started = asyncio.Event()
