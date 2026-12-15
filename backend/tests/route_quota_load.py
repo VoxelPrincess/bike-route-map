@@ -17,7 +17,7 @@ from uuid import NAMESPACE_URL, uuid5
 import requests
 
 import main
-from quota_accounting import PersistentQuotaAccountant, ProcessAdmission
+from quota_accounting import DEFAULT_SLOTS, PersistentQuotaAccountant, ProcessAdmission
 from route_test_support import InMemoryQuotaJournal, TEST_API_KEY
 from test_route_endpoint_contract import _post_json
 from test_route_safeguards import REQUEST
@@ -125,7 +125,7 @@ async def run_comparison(visitors: int, delay_seconds: float) -> dict:
             "blob_checks_per_60_seconds": 30,
             "public_daily_limit": 1500,
             "browser_daily_limit": 3,
-            "default_production_slots": 1,
+            "default_production_slots": DEFAULT_SLOTS,
             "visitors_per_run": visitors,
             "mock_ors_delay_seconds": delay_seconds,
         },

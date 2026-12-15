@@ -503,7 +503,7 @@ class RouteQuotaIntegrationTests(RouteApiTestCase):
         guard.release.assert_not_called()
 
     def test_limit_log_first_record_and_ten_second_summary(self):
-        self.set_admission()
+        self.set_admission(slots=1)
         held = self.accountant.admission.try_reserve(CLIENT_B)
         with self.assertLogs("uvicorn.error", level="INFO") as captured:
             self.assert_error(self.post(CLIENT_C), 429, "route_busy", "1")

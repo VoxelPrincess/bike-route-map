@@ -183,9 +183,9 @@ class QuotaAccountingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(caught.exception.code, "browser_quota_exhausted")
                 self.assertEqual(store.write_calls, 0)
 
-    async def test_default_is_one_slot_and_uuid_normalization_is_stable(self):
+    async def test_default_is_ten_slots_and_uuid_normalization_is_stable(self):
         admission = ProcessAdmission()
-        self.assertEqual(admission.slots, 1)
+        self.assertEqual(admission.slots, 10)
         self.assertEqual(normalize_client_id(" {" + CLIENT_A.upper() + "} "), CLIENT_A)
         for invalid in ("", "urn:uuid:" + CLIENT_A, CLIENT_A.replace("-", ""),
                         CLIENT_A[:8] + " " + CLIENT_A[9:]):

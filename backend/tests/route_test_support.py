@@ -89,7 +89,7 @@ class RouteApiTestCase(unittest.TestCase):
         self.quota_store = InMemoryQuotaJournal()
         self.accountant = PersistentQuotaAccountant(
             self.quota_store,
-            admission=ProcessAdmission(monotonic_clock=self.clock),
+            admission=ProcessAdmission(slots=1, monotonic_clock=self.clock),
             utc_clock=lambda: __import__("datetime").datetime.now(
                 __import__("datetime").timezone.utc
             ),
