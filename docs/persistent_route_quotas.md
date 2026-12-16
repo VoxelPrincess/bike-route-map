@@ -8,7 +8,7 @@ not routes or coordinates.
 
 | # | Control | Default | Scope / Python constant |
 | --- | --- | --- | --- |
-| **1** | **Concurrent routes** | **1 slot, no queue** | Process; `DEFAULT_SLOTS` |
+| **1** | **Concurrent routes** | **10 slots, no queue** | Process; `DEFAULT_SLOTS` |
 | **2** | **Browser allowance** | **3 attempts / rolling 24 h** | Shared journal; `DEFAULT_BROWSER_LIMIT` |
 | **3** | **ORS attempt window** | **10 / rolling 60 s** | Process; `DEFAULT_ORS_ATTEMPTS` |
 | 4 | Blob check window | 30 / rolling 60 s | Process; `DEFAULT_BLOB_CHECKS` |
@@ -17,8 +17,8 @@ not routes or coordinates.
 | 7 | Conditional writes | At most 3 per reservation | `MAX_CONDITIONAL_WRITES` |
 
 The first three controls are the immediate constraints for a visitor or burst;
-this is not a forecast of real traffic. Five, ten and fifteen slots are test
-candidates. One slot remains the temporary integration default.
+this is not a forecast of real traffic. The working default is ten slots, without
+a queue.
 
 Listed test clients have a separate browser allowance: by default, 30 reservations
 per rolling 24 hours instead of 3. Their reservations still consume the shared
