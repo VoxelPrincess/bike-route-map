@@ -135,17 +135,49 @@ export function isSampleMode(): boolean {
   return import.meta.env.VITE_USE_SAMPLE === '1';
 }
 
+function normalizeClientId(value: string): string | null {
+  const trimmed = value.trim();
+  const normalized = (trimmed.startsWith('{') && trimmed.endsWith('}')
+    ? trimmed.slice(1, -1) : trimmed).toLowerCase();
+  return normalized.length === 36
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(normalized)
+    ? normalized : null;
+}
+
+function routeClientId(): string {
+  const unavailable = () => new RouteRequestError(
+    'client_id_unavailable',
+    'This browser could not store its route client ID. Please allow site data and try again.',
+  );
+  let stored: string | null;
+  try {
+    stored = window.localStorage.getItem('bike-route-client-id');
+    if (stored === null) {
+      const generated = crypto.randomUUID();
+      window.localStorage.setItem('bike-route-client-id', generated);
+      stored = window.localStorage.getItem('bike-route-client-id');
+      if (stored !== generated) throw unavailable();
+    }
+  } catch {
+    throw unavailable();
+  }
+  const normalized = normalizeClientId(stored);
+  if (normalized === null) throw unavailable();
+  return normalized;
+}
+
 export async function fetchRouteAB(start: Coordinates, end: Coordinates, signal: AbortSignal): Promise<RouteResult> {
   const sample = isSampleMode();
   const base = (import.meta.env.VITE_API_BASE as string | undefined)?.trim().replace(/\/+$/, '');
   if (!sample && !base) {
     throw new RouteRequestError('backend_not_configured', 'Live routing is not configured.');
   }
+  const clientId = sample ? '' : routeClientId();
   try {
     const response = sample
       ? await fetch('/sample-route.json', { signal, cache: 'no-store' })
       : await fetch(`${base}/api/v1/route`, {
-        method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
+        method: 'POST', signal, headers: { 'Content-Type': 'application/json', 'X-Route-Client': clientId },
         body: JSON.stringify({ start, end, profile: 'cycling-regular' }),
       });
     if (sample && !response.ok) {
