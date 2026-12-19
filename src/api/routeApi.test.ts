@@ -103,6 +103,20 @@ describe('backend routing', () => {
     },
   );
 
+  it('reads a positive integer Retry-After and ignores an invalid header', async () => {
+    const limited = (retryAfter?: string) => new Response(JSON.stringify({
+      status: 'error', mode: 'live', route: null, surface: null,
+      error: { code: 'route_rate_limited', message: 'Route request limit reached' },
+    }), { status: 429, headers: retryAfter ? { 'Content-Type': 'application/json', 'Retry-After': retryAfter } : { 'Content-Type': 'application/json' } });
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(limited('42'))
+      .mockResolvedValueOnce(limited('soon'))
+      .mockResolvedValueOnce(limited()));
+    await expect(request()).rejects.toMatchObject({ code: 'route_rate_limited', retryAfterSeconds: 42 });
+    await expect(request()).rejects.toMatchObject({ code: 'route_rate_limited', retryAfterSeconds: null });
+    await expect(request()).rejects.toMatchObject({ code: 'route_rate_limited', retryAfterSeconds: null });
+  });
+
   it('preserves a partial route and the surface error', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(partialResult())));
     expect(await request()).toEqual(partialResult());

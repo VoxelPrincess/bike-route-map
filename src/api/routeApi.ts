@@ -24,11 +24,21 @@ export type RouteResult = LiveRouteResult | SampleRouteResult;
 
 export class RouteRequestError extends Error {
   readonly code: string;
-  constructor(code: string, message: string) {
+  readonly retryAfterSeconds: number | null;
+  constructor(code: string, message: string, retryAfterSeconds: number | null = null) {
     super(message);
     this.name = 'RouteRequestError';
     this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
+}
+
+export function parseRetryAfterSeconds(value: string | null): number | null {
+  if (value === null) return null;
+  const trimmed = value.trim();
+  if (!/^[1-9]\d*$/.test(trimmed)) return null;
+  const seconds = Number(trimmed);
+  return Number.isSafeInteger(seconds) ? seconds : null;
 }
 
 const record = (value: unknown): value is Record<string, unknown> =>
@@ -99,7 +109,11 @@ function parseLiveResult(value: unknown, response: Response): LiveRouteResult {
   if (!record(value) || value.mode !== 'live') return invalidResponse();
   if (!response.ok) {
     if (value.status === 'error' && value.route === null && value.surface === null && isError(value.error)) {
-      throw new RouteRequestError(value.error.code, value.error.message);
+      throw new RouteRequestError(
+        value.error.code,
+        value.error.message,
+        parseRetryAfterSeconds(response.headers.get('Retry-After')),
+      );
     }
     return invalidResponse();
   }
