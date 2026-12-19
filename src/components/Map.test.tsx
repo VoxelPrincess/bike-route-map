@@ -68,6 +68,7 @@ vi.mock('./MapClickHandler', () => ({
 }));
 
 beforeEach(() => {
+  window.localStorage.clear();
   vi.stubEnv('VITE_USE_SAMPLE', '0');
   vi.stubEnv('VITE_API_BASE', 'http://localhost:8000');
   vi.stubEnv('VITE_CARTO_API_KEY', 'test-carto-key');
@@ -309,15 +310,111 @@ it('draws each ORS surface segment in its matching color and reports its distanc
 
 it('keeps route and metrics on partial and explains missing surface', async () => {
   const logWarning = vi.spyOn(console, 'warn').mockImplementation(() => {});
-  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(partialResult())));
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(jsonResponse(liveResult()))
+    .mockResolvedValueOnce(jsonResponse(partialResult())));
   render(<Map />); selectRoute();
   expect(await screen.findByLabelText('Route details')).toBeTruthy();
-  expect(screen.getByText(/Surface coverage unavailable/).textContent).toContain('Surface data is missing.');
+  expect(screen.getByRole('heading', { name: 'Surface breakdown' })).toBeTruthy();
+  fireEvent.click(screen.getByText('Change B'));
+  expect((await screen.findByText(/Surface coverage unavailable/)).textContent).toContain('Surface data is missing.');
+  expect(screen.getByLabelText('Route details').textContent).toBe('1.20 km·7 min');
   expect(screen.getByTestId('route-line')).toBeTruthy();
   expect(screen.queryByRole('heading', { name: 'Surface breakdown' })).toBeNull();
   expect(logWarning).toHaveBeenCalledWith('[route] Surface unavailable', {
     code: 'surface_unavailable', message: 'Surface data is missing.',
   });
+});
+
+it.each([
+  ['route_busy', 'Other routes are being built. Please try again shortly.'],
+  ['route_rate_limited', 'Too many route requests.'],
+  ['quota_check_rate_limited', 'The service is temporarily busy.'],
+  ['browser_quota_exhausted', 'You have reached your route request limit.'],
+  ['public_quota_exhausted', 'The daily route limit has been reached.'],
+  ['quota_store_unavailable', 'Could not check route availability. Please try again later.'],
+  ['routes_disabled', 'Route planning is currently unavailable.'],
+  ['ors_not_configured', 'Route planning is currently unavailable.'],
+  ['client_id_required', 'This browser could not be identified for route planning.'],
+])('shows the controlled message for %s without logging an expected refusal', async (code, message) => {
+  const clientId = '12345678-1234-4abc-8def-123456789abc';
+  window.localStorage.setItem('bike-route-client-id', clientId);
+  const logError = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const response = new Response(JSON.stringify({
+    status: 'error', mode: 'live', route: null, surface: null,
+    error: { code, message: 'Untrusted backend details.' },
+  }), { status: 503, headers: { 'Content-Type': 'application/json', 'Retry-After': '123' } });
+  const fetch = vi.fn().mockResolvedValue(response); vi.stubGlobal('fetch', fetch);
+
+  render(<Map />); selectRoute();
+
+  expect((await screen.findByRole('alert')).textContent).toBe(message);
+  expect(screen.getByLabelText('Point A').textContent).toContain('Map point');
+  expect(screen.getByLabelText('Point B').textContent).toContain('Map point');
+  expect(screen.getAllByTestId('map-marker').map(marker => marker.dataset.position))
+    .toEqual(['[60.17,24.94]', '[60.2,24.96]']);
+  expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(window.localStorage.getItem('bike-route-client-id')).toBe(clientId);
+  expect(logError).not.toHaveBeenCalled();
+});
+
+it('shows an availability error without fetching when the client ID is unavailable', async () => {
+  window.localStorage.setItem('bike-route-client-id', 'invalid');
+  const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
+  const logError = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+  render(<Map />); selectRoute();
+
+  expect((await screen.findByRole('alert')).textContent)
+    .toBe('Could not check route availability. Please try again later.');
+  expect(screen.getByLabelText('Point A').textContent).toContain('Map point');
+  expect(screen.getByLabelText('Point B').textContent).toContain('Map point');
+  expect(screen.getAllByTestId('map-marker')).toHaveLength(2);
+  expect(window.localStorage.getItem('bike-route-client-id')).toBe('invalid');
+  expect(fetch).not.toHaveBeenCalled();
+  expect(logError).not.toHaveBeenCalled();
+});
+
+it.each(['ors_timeout', 'ors_unavailable', 'ors_invalid_response', 'route_not_found', 'unexpected_error', 'backend_not_configured'])(
+  'shows a generic message and preserves diagnostics for %s', async code => {
+    const logError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fetch = vi.fn().mockResolvedValue(jsonResponse({
+      status: 'error', mode: 'live', route: null, surface: null,
+      error: { code, message: 'Backend diagnostic details.' },
+    }, 429));
+    vi.stubGlobal('fetch', fetch);
+
+    render(<Map />); selectRoute();
+
+    expect((await screen.findByRole('alert')).textContent)
+      .toBe('Could not build the route. Please try again later.');
+    expect(screen.getByLabelText('Point A').textContent).toContain('Map point');
+    expect(screen.getByLabelText('Point B').textContent).toContain('Map point');
+    expect(screen.getAllByTestId('map-marker')).toHaveLength(2);
+    expect(logError).toHaveBeenCalledWith('[route] Request failed', {
+      code, message: 'Backend diagnostic details.',
+    });
+  },
+);
+
+it('shows a generic route error on a network failure', async () => {
+  const logError = vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network details')));
+  render(<Map />); selectRoute();
+  expect((await screen.findByRole('alert')).textContent)
+    .toBe('Could not build the route. Please try again later.');
+  expect(logError).toHaveBeenCalledWith('[route] Request failed', {
+    code: 'network_error', message: 'Cannot reach the routing service. Please try again.',
+  });
+});
+
+it('preserves the missing backend configuration message without fetching', async () => {
+  vi.stubEnv('VITE_API_BASE', '');
+  const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  render(<Map />); selectRoute();
+  expect((await screen.findByRole('alert')).textContent).toBe('Live routing is not configured.');
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 it('clears a previous route on failure and supports an explicit retry', async () => {
@@ -330,7 +427,8 @@ it('clears a previous route on failure and supports an explicit retry', async ()
   render(<Map />); selectRoute();
   await screen.findByLabelText('Route details');
   fireEvent.click(screen.getByText('Change B'));
-  expect((await screen.findByRole('alert')).textContent).toBe('Routing timed out.');
+  expect((await screen.findByRole('alert')).textContent)
+    .toBe('Could not build the route. Please try again later.');
   expect(logError).toHaveBeenCalledWith('[route] Request failed', {
     code: 'ors_timeout', message: 'Routing timed out.',
   });
