@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { fetchRouteAB, isSampleMode, RouteRequestError } from '../api/routeApi';
-import type { Coordinates, RouteResult } from '../api/routeApi';
+import type { Coordinates, LiveRouteResult, RouteResult } from '../api/routeApi';
 
 const routeFailureMessage = 'Could not build the route. Please try again later.';
 const availabilityMessage = 'Could not check route availability. Please try again later.';
@@ -27,6 +27,7 @@ type RouteState = {
   message: string | null;
   retryAt: number | null;
   retryKind: 'countdown' | 'daily' | null;
+  origin: 'request' | 'history' | null;
 };
 
 function localDay(value: Date): string {
@@ -79,10 +80,11 @@ export function useRoute(from: Coordinates | null, to: Coordinates | null) {
   const selection = from && to ? JSON.stringify([from, to]) : null;
   const generation = useRef(0);
   const controller = useRef<AbortController | null>(null);
+  const savedSelection = useRef<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [now, setNow] = useState(() => Date.now());
   const [state, setState] = useState<RouteState>({
-    selection: null, requestId: 0, phase: 'idle', result: null, message: null, retryAt: null, retryKind: null,
+    selection: null, requestId: 0, phase: 'idle', result: null, message: null, retryAt: null, retryKind: null, origin: null,
   });
 
   useLayoutEffect(() => {
@@ -108,16 +110,18 @@ export function useRoute(from: Coordinates | null, to: Coordinates | null) {
   }, [state.retryAt]);
 
   useEffect(() => {
+    if (selection !== null && savedSelection.current === selection) return;
+    savedSelection.current = null;
     const requestId = ++generation.current;
     const abort = new AbortController();
     controller.current = abort;
     if (!selection) {
-      setState({ selection, requestId, phase: 'idle', result: null, message: null, retryAt: null, retryKind: null });
+      setState({ selection, requestId, phase: 'idle', result: null, message: null, retryAt: null, retryKind: null, origin: null });
     } else {
       const [start, end] = JSON.parse(selection) as [Coordinates, Coordinates];
       const sample = isSampleMode();
       const backendConfigured = Boolean((import.meta.env.VITE_API_BASE as string | undefined)?.trim().replace(/\/+$/, ''));
-      setState({ selection, requestId, phase: 'loading', result: null, message: null, retryAt: null, retryKind: null });
+      setState({ selection, requestId, phase: 'loading', result: null, message: null, retryAt: null, retryKind: null, origin: null });
       fetchRouteAB(start, end, abort.signal).then(result => {
         if (abort.signal.aborted || requestId !== generation.current) return;
         if (result.status === 'partial') {
@@ -134,7 +138,7 @@ export function useRoute(from: Coordinates | null, to: Coordinates | null) {
           console.info(`Route surface segments: ${result.surface.segments.length}`);
           console.groupEnd();
         }
-        setState({ selection, requestId, phase: 'ready', result, message: null, retryAt: null, retryKind: null });
+        setState({ selection, requestId, phase: 'ready', result, message: null, retryAt: null, retryKind: null, origin: 'request' });
       }).catch(error => {
         if (abort.signal.aborted || requestId !== generation.current) return;
         const code = error instanceof RouteRequestError ? error.code : 'route_failed';
@@ -147,7 +151,7 @@ export function useRoute(from: Coordinates | null, to: Coordinates | null) {
         const receivedAt = Date.now();
         const retryAfterSeconds = error instanceof RouteRequestError ? error.retryAfterSeconds : null;
         setNow(receivedAt);
-        setState({ selection, requestId, phase: 'error', result: null, message,
+        setState({ selection, requestId, phase: 'error', result: null, message, origin: null,
           ...waitForRetry(sample ? '' : code, sample ? null : retryAfterSeconds, receivedAt) });
       });
     }
@@ -157,8 +161,18 @@ export function useRoute(from: Coordinates | null, to: Coordinates | null) {
   function clear() {
     ++generation.current;
     controller.current?.abort();
+    savedSelection.current = null;
     setState({ selection: null, requestId: generation.current, phase: 'idle', result: null, message: null,
-      retryAt: null, retryKind: null });
+      retryAt: null, retryKind: null, origin: null });
+  }
+
+  function openSaved(from: Coordinates, to: Coordinates, result: LiveRouteResult) {
+    ++generation.current;
+    controller.current?.abort();
+    const saved = JSON.stringify([from, to]);
+    savedSelection.current = saved;
+    setState({ selection: saved, requestId: generation.current, phase: 'ready', result, message: null,
+      retryAt: null, retryKind: null, origin: 'history' });
   }
 
   function retry() {
@@ -166,14 +180,14 @@ export function useRoute(from: Coordinates | null, to: Coordinates | null) {
     ++generation.current;
     controller.current?.abort();
     setState({ selection, requestId: generation.current, phase: 'loading', result: null, message: null,
-      retryAt: null, retryKind: null });
+      retryAt: null, retryKind: null, origin: null });
     setAttempt(value => value + 1);
   }
 
   // Hide the old route during the render before the new selection's effect runs.
   const current: RouteState = state.selection === selection ? state : {
     selection, requestId: generation.current, phase: selection ? 'loading' : 'idle', result: null, message: null,
-    retryAt: null, retryKind: null,
+    retryAt: null, retryKind: null, origin: null,
   };
   const hint = current.phase === 'error' ? retryHint(current.retryKind, current.retryAt, now) : null;
   return {
@@ -181,6 +195,7 @@ export function useRoute(from: Coordinates | null, to: Coordinates | null) {
     message: hint && current.message ? `${current.message} ${hint}` : current.message,
     retryReady: current.retryAt === null || now >= current.retryAt,
     clear,
+    openSaved,
     retry,
   };
 }

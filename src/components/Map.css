@@ -180,6 +180,58 @@
   font-size: 0.875rem;
 }
 
+.route-history {
+  box-sizing: border-box;
+  width: min(360px, 100%);
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgb(255 255 255 / 96%);
+  box-shadow: 0 2px 8px #0001;
+  font: 0.82rem system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  pointer-events: auto;
+}
+
+.route-history__heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.route-history .route-controls__button {
+  padding: 3px 8px;
+  font-size: 0.8rem;
+}
+
+.route-history p {
+  margin: 4px 0;
+}
+
+.route-history ol {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.route-history__route {
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid #c9c9c9;
+  border-radius: 4px;
+  background: #fff;
+  color: #1f2937;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.route-history__route:hover {
+  background: #f4f4f4;
+}
+
 .surface-chart-overlay {
   position: absolute;
   bottom: 16px;
