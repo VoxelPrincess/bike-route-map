@@ -68,6 +68,7 @@ vi.mock('./MapClickHandler', () => ({
 }));
 
 beforeEach(() => {
+  window.localStorage.clear();
   vi.stubEnv('VITE_USE_SAMPLE', '0');
   vi.stubEnv('VITE_API_BASE', 'http://localhost:8000');
   vi.stubEnv('VITE_CARTO_API_KEY', 'test-carto-key');
@@ -309,15 +310,292 @@ it('draws each ORS surface segment in its matching color and reports its distanc
 
 it('keeps route and metrics on partial and explains missing surface', async () => {
   const logWarning = vi.spyOn(console, 'warn').mockImplementation(() => {});
-  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(partialResult())));
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(jsonResponse(liveResult()))
+    .mockResolvedValueOnce(jsonResponse(partialResult())));
   render(<Map />); selectRoute();
   expect(await screen.findByLabelText('Route details')).toBeTruthy();
-  expect(screen.getByText(/Surface coverage unavailable/).textContent).toContain('Surface data is missing.');
+  expect(screen.getByRole('heading', { name: 'Surface breakdown' })).toBeTruthy();
+  fireEvent.click(screen.getByText('Change B'));
+  expect((await screen.findByText(/Surface coverage unavailable/)).textContent).toContain('Surface data is missing.');
+  expect(screen.getByLabelText('Route details').textContent).toBe('1.20 km·7 min');
   expect(screen.getByTestId('route-line')).toBeTruthy();
   expect(screen.queryByRole('heading', { name: 'Surface breakdown' })).toBeNull();
   expect(logWarning).toHaveBeenCalledWith('[route] Surface unavailable', {
     code: 'surface_unavailable', message: 'Surface data is missing.',
   });
+});
+
+it.each([
+  ['route_busy', 'Other routes are being built. Please try again shortly.'],
+  ['route_rate_limited', 'Too many route requests.'],
+  ['quota_check_rate_limited', 'The service is temporarily busy.'],
+  ['browser_quota_exhausted', 'You have reached your route request limit.'],
+  ['public_quota_exhausted', 'The daily route limit has been reached.'],
+  ['quota_store_unavailable', 'Could not check route availability. Please try again later.'],
+  ['routes_disabled', 'Route planning is currently unavailable.'],
+  ['ors_not_configured', 'Route planning is currently unavailable.'],
+  ['client_id_required', 'This browser could not be identified for route planning.'],
+])('shows the controlled message for %s without logging an expected refusal', async (code, message) => {
+  const clientId = '12345678-1234-4abc-8def-123456789abc';
+  window.localStorage.setItem('bike-route-client-id', clientId);
+  const logError = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const response = new Response(JSON.stringify({
+    status: 'error', mode: 'live', route: null, surface: null,
+    error: { code, message: 'Untrusted backend details.' },
+  }), { status: 503, headers: { 'Content-Type': 'application/json' } });
+  const fetch = vi.fn().mockResolvedValue(response); vi.stubGlobal('fetch', fetch);
+
+  render(<Map />); selectRoute();
+
+  expect((await screen.findByRole('alert')).textContent).toBe(message);
+  expect(screen.getByLabelText('Point A').textContent).toContain('Map point');
+  expect(screen.getByLabelText('Point B').textContent).toContain('Map point');
+  expect(screen.getAllByTestId('map-marker').map(marker => marker.dataset.position))
+    .toEqual(['[60.17,24.94]', '[60.2,24.96]']);
+  expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(window.localStorage.getItem('bike-route-client-id')).toBe(clientId);
+  expect(logError).not.toHaveBeenCalled();
+});
+
+it('shows an availability error without fetching when the client ID is unavailable', async () => {
+  window.localStorage.setItem('bike-route-client-id', 'invalid');
+  const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
+  const logError = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+  render(<Map />); selectRoute();
+
+  expect((await screen.findByRole('alert')).textContent)
+    .toBe('Could not check route availability. Please try again later.');
+  expect(screen.getByLabelText('Point A').textContent).toContain('Map point');
+  expect(screen.getByLabelText('Point B').textContent).toContain('Map point');
+  expect(screen.getAllByTestId('map-marker')).toHaveLength(2);
+  expect(window.localStorage.getItem('bike-route-client-id')).toBe('invalid');
+  expect(fetch).not.toHaveBeenCalled();
+  expect(logError).not.toHaveBeenCalled();
+});
+
+it.each(['ors_timeout', 'ors_unavailable', 'ors_invalid_response', 'route_not_found', 'unexpected_error', 'backend_not_configured'])(
+  'shows a generic message and preserves diagnostics for %s', async code => {
+    const logError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fetch = vi.fn().mockResolvedValue(jsonResponse({
+      status: 'error', mode: 'live', route: null, surface: null,
+      error: { code, message: 'Backend diagnostic details.' },
+    }, 429));
+    vi.stubGlobal('fetch', fetch);
+
+    render(<Map />); selectRoute();
+
+    expect((await screen.findByRole('alert')).textContent)
+      .toBe('Could not build the route. Please try again later.');
+    expect(screen.getByLabelText('Point A').textContent).toContain('Map point');
+    expect(screen.getByLabelText('Point B').textContent).toContain('Map point');
+    expect(screen.getAllByTestId('map-marker')).toHaveLength(2);
+    expect(logError).toHaveBeenCalledWith('[route] Request failed', {
+      code, message: 'Backend diagnostic details.',
+    });
+  },
+);
+
+it('shows a generic route error on a network failure', async () => {
+  const logError = vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network details')));
+  render(<Map />); selectRoute();
+  expect((await screen.findByRole('alert')).textContent)
+    .toBe('Could not build the route. Please try again later.');
+  expect(logError).toHaveBeenCalledWith('[route] Request failed', {
+    code: 'network_error', message: 'Cannot reach the routing service. Please try again.',
+  });
+});
+
+it('preserves the missing backend configuration message without fetching', async () => {
+  vi.stubEnv('VITE_API_BASE', '');
+  const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  render(<Map />); selectRoute();
+  expect((await screen.findByRole('alert')).textContent).toBe('Live routing is not configured.');
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+function limitResponse(code: string, retryAfter?: string) {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (retryAfter !== undefined) headers['Retry-After'] = retryAfter;
+  return new Response(JSON.stringify({
+    status: 'error', mode: 'live', route: null, surface: null,
+    error: { code, message: 'Untrusted backend details.' },
+  }), { status: 429, headers });
+}
+
+it.each([
+  ['route_rate_limited', 'Too many route requests.'],
+  ['quota_check_rate_limited', 'The service is temporarily busy.'],
+])('counts down %s and sends one manual retry with the same points', async (code, message) => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 11, 19, 12, 0, 0));
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(limitResponse(code, '42'))
+    .mockResolvedValueOnce(jsonResponse(liveResult()));
+  vi.stubGlobal('fetch', fetch);
+  render(<Map />); selectRoute();
+  await act(async () => {});
+
+  expect(screen.getByRole('alert').textContent).toBe(`${message} Try again in 42 seconds.`);
+  const retry = screen.getByRole('button', { name: 'Try again' });
+  expect(retry).toHaveProperty('disabled', true);
+  fireEvent.click(retry);
+  expect(fetch).toHaveBeenCalledTimes(1);
+
+  await act(async () => { vi.advanceTimersByTime(1000); });
+  expect(screen.getByRole('alert').textContent).toBe(`${message} Try again in 41 seconds.`);
+  await act(async () => { vi.advanceTimersByTime(41000); });
+  expect(screen.getByRole('alert').textContent).toBe(message);
+  expect(retry).toHaveProperty('disabled', false);
+  expect(fetch).toHaveBeenCalledTimes(1);
+
+  fireEvent.click(retry);
+  await act(async () => {});
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({
+    start: [24.94, 60.17], end: [24.96, 60.20], profile: 'cycling-regular',
+  });
+  expect(screen.getByLabelText('Route details')).toBeTruthy();
+});
+
+it.each([
+  ['browser_quota_exhausted', 'You have reached your route request limit.'],
+  ['public_quota_exhausted', 'The daily route limit has been reached.'],
+])('shows the local retry time for %s, including tomorrow', async (code, message) => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 11, 19, 23, 0, 0));
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(limitResponse(code, '7200')));
+  render(<Map />); selectRoute();
+  await act(async () => {});
+
+  expect(screen.getByRole('alert').textContent).toBe(`${message} Try again tomorrow after 01:00.`);
+  expect(screen.getByRole('button', { name: 'Try again' })).toHaveProperty('disabled', true);
+});
+
+it('shows a same-day local retry time for a daily limit', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 11, 19, 12, 0, 0));
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(limitResponse('browser_quota_exhausted', '3600')));
+  render(<Map />); selectRoute();
+  await act(async () => {});
+  expect(screen.getByRole('alert').textContent)
+    .toBe('You have reached your route request limit. Try again after 13:00.');
+});
+
+it('rounds a daily retry time up to the next minute and unlocks at the exact deadline', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 11, 19, 12, 0, 0));
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(limitResponse('browser_quota_exhausted', '90')));
+  render(<Map />); selectRoute();
+  await act(async () => {});
+  expect(screen.getByRole('alert').textContent)
+    .toBe('You have reached your route request limit. Try again after 12:02.');
+  const retry = screen.getByRole('button', { name: 'Try again' });
+  expect(retry).toHaveProperty('disabled', true);
+  await act(async () => { vi.advanceTimersByTime(89999); });
+  expect(retry).toHaveProperty('disabled', true);
+  await act(async () => { vi.advanceTimersByTime(1); });
+  expect(retry).toHaveProperty('disabled', false);
+});
+
+it('rounds a daily retry across midnight into the next local day', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 11, 19, 23, 59, 0));
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(limitResponse('public_quota_exhausted', '30')));
+  render(<Map />); selectRoute();
+  await act(async () => {});
+  expect(screen.getByRole('alert').textContent)
+    .toBe('The daily route limit has been reached. Try again tomorrow after 00:00.');
+});
+
+it('stops the retry timer when the Retry-After deadline expires', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 11, 19, 12, 0, 0));
+  const clearInterval = vi.spyOn(window, 'clearInterval');
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(limitResponse('route_rate_limited', '2')));
+  render(<Map />); selectRoute();
+  await act(async () => {});
+  expect(screen.getByRole('button', { name: 'Try again' })).toHaveProperty('disabled', true);
+  await act(async () => { vi.advanceTimersByTime(2000); });
+  expect(screen.getByRole('button', { name: 'Try again' })).toHaveProperty('disabled', false);
+  expect(clearInterval).toHaveBeenCalled();
+  const cleared = clearInterval.mock.calls.length;
+  await act(async () => { vi.advanceTimersByTime(5000); });
+  expect(clearInterval.mock.calls.length).toBe(cleared);
+});
+
+it('enables Try again immediately when the Retry-After deadline has already passed', async () => {
+  vi.useFakeTimers();
+  const start = new Date(2026, 11, 19, 12, 0, 0).getTime();
+  vi.setSystemTime(start);
+  vi.spyOn(Date, 'now').mockImplementation(() => (
+    new Error().stack?.includes('stopIfDue') ? start + 2000 : start
+  ));
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(limitResponse('route_rate_limited', '1')));
+  render(<Map />); selectRoute();
+  await act(async () => {});
+  expect(screen.getByRole('alert').textContent).toBe('Too many route requests.');
+  expect(screen.getByRole('button', { name: 'Try again' })).toHaveProperty('disabled', false);
+});
+
+it('ignores a Retry-After value that cannot become a valid date', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(limitResponse('route_rate_limited', '9000000000000')));
+  render(<Map />); selectRoute();
+  expect((await screen.findByRole('alert')).textContent).toBe('Too many route requests.');
+  expect(screen.getByRole('button', { name: 'Try again' })).toHaveProperty('disabled', false);
+});
+
+it('shows a later local date and time for a daily limit', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 11, 19, 12, 0, 0));
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(limitResponse('public_quota_exhausted', '172800')));
+  render(<Map />); selectRoute();
+  await act(async () => {});
+  expect(screen.getByRole('alert').textContent)
+    .toBe('The daily route limit has been reached. Try again on 21 Dec 2026 after 12:00.');
+});
+
+it.each([undefined, 'soon', '0', '1.5', '-3'])('keeps the base message when Retry-After is %s', async retryAfter => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(limitResponse('route_rate_limited', retryAfter)));
+  render(<Map />); selectRoute();
+  expect((await screen.findByRole('alert')).textContent).toBe('Too many route requests.');
+  expect(screen.getByRole('button', { name: 'Try again' })).toHaveProperty('disabled', false);
+});
+
+it('keeps the busy message without a countdown when route_busy includes Retry-After', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(limitResponse('route_busy', '1')));
+  render(<Map />); selectRoute();
+  expect((await screen.findByRole('alert')).textContent)
+    .toBe('Other routes are being built. Please try again shortly.');
+  expect(screen.getByRole('button', { name: 'Try again' })).toHaveProperty('disabled', false);
+});
+
+it('clears the countdown on Reset and when the destination changes', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 11, 19, 12, 0, 0));
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(limitResponse('route_rate_limited', '42'))
+    .mockResolvedValueOnce(limitResponse('route_rate_limited', '42'))
+    .mockImplementation(() => Promise.resolve(jsonResponse(liveResult())));
+  vi.stubGlobal('fetch', fetch);
+  render(<Map />); selectRoute();
+  await act(async () => {});
+  expect(screen.getByRole('alert').textContent).toContain('Try again in 42 seconds.');
+
+  fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByRole('status').textContent).toBe('Click to select point A');
+
+  selectRoute();
+  await act(async () => {});
+  expect(screen.getByRole('alert').textContent).toContain('Try again in 42 seconds.');
+  fireEvent.click(screen.getByText('Change B'));
+  await act(async () => {});
+  expect(screen.queryByText(/Try again in/)).toBeNull();
+  expect(screen.getByLabelText('Route details')).toBeTruthy();
 });
 
 it('clears a previous route on failure and supports an explicit retry', async () => {
@@ -330,7 +608,8 @@ it('clears a previous route on failure and supports an explicit retry', async ()
   render(<Map />); selectRoute();
   await screen.findByLabelText('Route details');
   fireEvent.click(screen.getByText('Change B'));
-  expect((await screen.findByRole('alert')).textContent).toBe('Routing timed out.');
+  expect((await screen.findByRole('alert')).textContent)
+    .toBe('Could not build the route. Please try again later.');
   expect(logError).toHaveBeenCalledWith('[route] Request failed', {
     code: 'ors_timeout', message: 'Routing timed out.',
   });

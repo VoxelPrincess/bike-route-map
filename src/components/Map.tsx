@@ -59,7 +59,7 @@ const Map = () => {
   const cycleHadErrors = useRef(false);
   const cleanCycleCompleted = useRef(false);
   const missingKeyReported = useRef(false);
-  const { phase, result, message, requestId, clear, retry } = useRoute(
+  const { phase, result, message, requestId, retryReady, clear, retry } = useRoute(
     from?.coordinates ?? null,
     to?.coordinates ?? null,
   );
@@ -209,7 +209,9 @@ const Map = () => {
                 {metrics.duration_s !== null && <span>{formatDuration(metrics.duration_s)}</span>}
               </div>
             )}
-            {phase === 'error' && from && to && <button className="route-controls__button" onClick={retry}>Try again</button>}
+            {phase === 'error' && from && to && (
+              <button className="route-controls__button" onClick={retry} disabled={!retryReady}>Try again</button>
+            )}
             {(from || to) && <button className="route-controls__button" onClick={reset}>Reset</button>}
           </div>
         </div>

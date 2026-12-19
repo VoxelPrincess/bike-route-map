@@ -58,6 +58,41 @@ it('reset invalidates a pending response even if fetch ignores abort', async () 
   expect(result.current.result).toBeNull();
 });
 
+it('ignores a late refusal with Retry-After after a newer route', async () => {
+  const old = deferred<Response>(); const newer = deferred<Response>();
+  const fetch = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(newer.promise);
+  vi.stubGlobal('fetch', fetch);
+  const { result, rerender } = renderHook(({ end }) => useRoute(from, end), { initialProps: { end: to } });
+  rerender({ end: next });
+  await act(async () => { newer.resolve(jsonResponse(liveResult(2400))); });
+  await act(async () => {
+    old.resolve(new Response(JSON.stringify({
+      status: 'error', mode: 'live', route: null, surface: null,
+      error: { code: 'route_rate_limited', message: 'Route request limit reached' },
+    }), { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '42' } }));
+  });
+  expect(result.current.phase).toBe('ready');
+  expect(result.current.result?.route.properties.distance_m).toBe(2400);
+  expect(result.current.message).toBeNull();
+  expect(result.current.retryAt).toBeNull();
+});
+
+it('keeps the retry deadline across a rerender with the same points', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 11, 19, 12, 0, 0));
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+    status: 'error', mode: 'live', route: null, surface: null,
+    error: { code: 'route_rate_limited', message: 'Route request limit reached' },
+  }), { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '42' } })));
+  const { result, rerender } = renderHook(() => useRoute(from, to));
+  await act(async () => {});
+  const retryAt = result.current.retryAt;
+  expect(result.current.message).toBe('Too many route requests. Try again in 42 seconds.');
+  rerender();
+  expect(result.current.retryAt).toBe(retryAt);
+  expect(result.current.message).toBe('Too many route requests. Try again in 42 seconds.');
+});
+
 it('aborts pending work on unmount', () => {
   const fetch = vi.fn().mockReturnValue(new Promise(() => {})); vi.stubGlobal('fetch', fetch);
   const { unmount } = renderHook(() => useRoute(from, to));
