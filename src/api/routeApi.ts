@@ -105,6 +105,13 @@ function invalidResponse(): never {
   throw new RouteRequestError('invalid_response', 'The routing service returned an invalid response. Please try again.');
 }
 
+export function isLiveRouteResult(value: unknown): value is LiveRouteResult {
+  if (!record(value) || value.mode !== 'live' || !isRoute(value.route)) return false;
+  if (value.status === 'partial') return value.surface === null && isError(value.error);
+  return value.status === 'ok' && value.error === null
+    && isSurface(value.surface, value.route.geometry.coordinates.length);
+}
+
 function parseLiveResult(value: unknown, response: Response): LiveRouteResult {
   if (!record(value) || value.mode !== 'live') return invalidResponse();
   if (!response.ok) {
@@ -117,11 +124,11 @@ function parseLiveResult(value: unknown, response: Response): LiveRouteResult {
     }
     return invalidResponse();
   }
-  if (response.status !== 200 || !isRoute(value.route)) return invalidResponse();
-  if (value.status === 'partial' && value.surface === null && isError(value.error)) {
+  if (response.status !== 200 || !isLiveRouteResult(value)) return invalidResponse();
+  if (value.status === 'partial') {
     return { status: 'partial', mode: 'live', route: value.route, surface: null, error: value.error };
   }
-  if (value.status === 'ok' && isSurface(value.surface, value.route.geometry.coordinates.length) && value.error === null) {
+  if (value.status === 'ok') {
     return { status: 'ok', mode: 'live', route: value.route, surface: value.surface, error: null };
   }
   return invalidResponse();

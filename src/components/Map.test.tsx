@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { useState } from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import Map from './Map';
 import type { Place } from '../types/place';
@@ -77,6 +77,256 @@ const selectRoute = () => {
   fireEvent.click(screen.getByText('Select A'));
   fireEvent.click(screen.getByText('Select B'));
 };
+
+const savedRouteButtons = () => within(screen.getByRole('region', { name: 'Your routes' }))
+  .queryAllByRole('listitem').map(item => within(item).getByRole('button'));
+
+it('keeps the latest three live routes, restores the list without fetching, and opens and resets a route', async () => {
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(jsonResponse(liveResult(1000)))
+    .mockResolvedValueOnce(jsonResponse(liveResult(2000)))
+    .mockResolvedValueOnce(jsonResponse(liveResult(3000)))
+    .mockResolvedValueOnce(jsonResponse(liveResult(4000)))
+    .mockResolvedValueOnce(jsonResponse(liveResult(5000)))
+    .mockResolvedValueOnce(jsonResponse(liveResult(6000)));
+  vi.stubGlobal('fetch', fetch);
+  const { unmount } = render(<Map />);
+  expect(screen.getByText('Routes are saved in this browser.')).toBeTruthy();
+
+  selectRoute();
+  await waitFor(() => expect(savedRouteButtons()).toHaveLength(1));
+  fireEvent.click(screen.getByText('Change B'));
+  await waitFor(() => expect(savedRouteButtons()).toHaveLength(2));
+  fireEvent.click(screen.getByText('Select B'));
+  await waitFor(() => expect(savedRouteButtons()).toHaveLength(3));
+  fireEvent.click(screen.getByText('Change B'));
+  await waitFor(() => expect(savedRouteButtons()[0].textContent).toContain('4.00 km'));
+  expect(savedRouteButtons().map(button => button.textContent?.match(/\d\.\d{2} km/)?.[0]))
+    .toEqual(['4.00 km', '3.00 km', '2.00 km']);
+  const stored = window.localStorage.getItem('bike-route-history');
+
+  unmount();
+  fetch.mockClear();
+  render(<Map />);
+  expect(savedRouteButtons()).toHaveLength(3);
+  expect(screen.queryAllByTestId('map-marker')).toHaveLength(0);
+  expect(screen.queryByTestId('route-line')).toBeNull();
+  expect(screen.getByLabelText('Point A').textContent).toContain('Select point A');
+  expect(screen.getByLabelText('Point B').textContent).toContain('Select point B');
+  expect(fetch).not.toHaveBeenCalled();
+
+  fireEvent.click(savedRouteButtons()[0]);
+  expect(screen.getByLabelText('Route details').textContent).toBe('4.00 km·7 min');
+  expect(screen.getAllByTestId('map-marker').map(marker => marker.dataset.position))
+    .toEqual(['[60.17,24.94]', '[60.21,24.97]']);
+  expect(screen.getByTestId('route-line')).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'Surface breakdown' })).toBeTruthy();
+  expect(fetch).not.toHaveBeenCalled();
+  expect(window.localStorage.getItem('bike-route-history')).toBe(stored);
+
+  fireEvent.click(screen.getByText('Select B'));
+  await waitFor(() => expect(screen.getByLabelText('Route details').textContent).toBe('5.00 km·7 min'));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const updated = window.localStorage.getItem('bike-route-history');
+  fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
+  expect(screen.queryByTestId('route-line')).toBeNull();
+  expect(savedRouteButtons()).toHaveLength(3);
+  expect(window.localStorage.getItem('bike-route-history')).toBe(updated);
+  selectRoute();
+  await waitFor(() => expect(screen.getByLabelText('Route details').textContent).toBe('6.00 km·7 min'));
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('restores a partial route without fetching or adding a duplicate', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const fetch = vi.fn().mockResolvedValue(jsonResponse(partialResult()));
+  vi.stubGlobal('fetch', fetch);
+  const { unmount } = render(<Map />);
+  selectRoute();
+  await waitFor(() => expect(savedRouteButtons()).toHaveLength(1));
+  const stored = window.localStorage.getItem('bike-route-history');
+  unmount();
+  fetch.mockClear();
+
+  render(<Map />);
+  fireEvent.click(savedRouteButtons()[0]);
+  expect(screen.getByLabelText('Route details').textContent).toBe('1.20 km·7 min');
+  expect(screen.getByTestId('route-line')).toBeTruthy();
+  expect(screen.getAllByTestId('map-marker')).toHaveLength(2);
+  expect(screen.queryByRole('heading', { name: 'Surface breakdown' })).toBeNull();
+  expect(screen.getByText(/Surface coverage unavailable/)).toBeTruthy();
+  expect(fetch).not.toHaveBeenCalled();
+  expect(window.localStorage.getItem('bike-route-history')).toBe(stored);
+});
+
+it('ignores a late response from an earlier request after opening history', async () => {
+  const pending = deferred<Response>();
+  const fetch = vi.fn().mockResolvedValueOnce(jsonResponse(liveResult(1200))).mockReturnValueOnce(pending.promise);
+  vi.stubGlobal('fetch', fetch);
+  render(<Map />); selectRoute();
+  await waitFor(() => expect(savedRouteButtons()).toHaveLength(1));
+  const stored = window.localStorage.getItem('bike-route-history');
+  fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
+  selectRoute();
+  expect(fetch).toHaveBeenCalledTimes(2);
+  fireEvent.click(savedRouteButtons()[0]);
+  expect(fetch.mock.calls[1][1].signal.aborted).toBe(true);
+  await act(async () => { pending.resolve(jsonResponse(liveResult(9000))); });
+
+  expect(screen.getByLabelText('Route details').textContent).toBe('1.20 km·7 min');
+  expect(screen.getAllByTestId('map-marker').map(marker => marker.dataset.position))
+    .toEqual(['[60.17,24.94]', '[60.2,24.96]']);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(window.localStorage.getItem('bike-route-history')).toBe(stored);
+});
+
+it('clears a retry countdown when a saved route is opened', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(jsonResponse(liveResult()))
+    .mockResolvedValueOnce(new Response(JSON.stringify({
+      status: 'error', mode: 'live', route: null, surface: null,
+      error: { code: 'route_rate_limited', message: 'Too many requests' },
+    }), { status: 429, headers: { 'Retry-After': '60' } }));
+  vi.stubGlobal('fetch', fetch);
+  render(<Map />); selectRoute();
+  await waitFor(() => expect(savedRouteButtons()).toHaveLength(1));
+  fireEvent.click(screen.getByText('Change B'));
+  expect((await screen.findByRole('alert')).textContent).toContain('Try again in');
+  fireEvent.click(savedRouteButtons()[0]);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.queryByText(/Try again in/)).toBeNull();
+  expect(screen.getByLabelText('Route details')).toBeTruthy();
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('clears only route history and keeps the current route and client ID', async () => {
+  const clientId = '12345678-1234-4abc-8def-123456789abc';
+  window.localStorage.setItem('bike-route-client-id', clientId);
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(liveResult())));
+  render(<Map />); selectRoute();
+  await waitFor(() => expect(savedRouteButtons()).toHaveLength(1));
+  fireEvent.click(screen.getByRole('button', { name: 'Clear history' }));
+  expect(window.localStorage.getItem('bike-route-history')).toBeNull();
+  expect(window.localStorage.getItem('bike-route-client-id')).toBe(clientId);
+  expect(savedRouteButtons()).toHaveLength(0);
+  expect(screen.getByLabelText('Route details')).toBeTruthy();
+  expect(screen.getByTestId('route-line')).toBeTruthy();
+});
+
+it('keeps saved history visible if it cannot be cleared', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(liveResult())));
+  render(<Map />); selectRoute();
+  await waitFor(() => expect(savedRouteButtons()).toHaveLength(1));
+  const stored = window.localStorage.getItem('bike-route-history');
+  vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => { throw new Error('Storage unavailable'); });
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  fireEvent.click(screen.getByRole('button', { name: 'Clear history' }));
+  expect(savedRouteButtons()).toHaveLength(1);
+  expect(window.localStorage.getItem('bike-route-history')).toBe(stored);
+  expect(screen.getByRole('alert').textContent).toBe('Route history is unavailable in this browser.');
+  expect(warning).toHaveBeenCalledWith('[route] Could not clear route history');
+});
+
+it('leaves the route visible and reports a history write failure', async () => {
+  window.localStorage.setItem('bike-route-client-id', '12345678-1234-4abc-8def-123456789abc');
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(jsonResponse(liveResult()))
+    .mockResolvedValueOnce(jsonResponse(liveResult(2400))));
+  render(<Map />); selectRoute();
+  await waitFor(() => expect(savedRouteButtons()).toHaveLength(1));
+  const stored = window.localStorage.getItem('bike-route-history');
+  const setItem = Storage.prototype.setItem;
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+    if (key === 'bike-route-history') throw new Error('Storage full');
+    return setItem.call(this, key, value);
+  });
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  fireEvent.click(screen.getByText('Change B'));
+  await waitFor(() => expect(screen.getByLabelText('Route details').textContent).toBe('2.40 km·7 min'));
+  expect((await screen.findByRole('alert')).textContent).toBe('Route history is unavailable in this browser.');
+  expect(screen.getByTestId('route-line')).toBeTruthy();
+  expect(savedRouteButtons()).toHaveLength(1);
+  expect(savedRouteButtons()[0].textContent).toContain('1.20 km');
+  expect(window.localStorage.getItem('bike-route-history')).toBe(stored);
+  expect(warning).toHaveBeenCalledWith('[route] Could not save route history');
+});
+
+it('reports when a history write does not persist', async () => {
+  window.localStorage.setItem('bike-route-client-id', '12345678-1234-4abc-8def-123456789abc');
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {});
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(liveResult())));
+  render(<Map />); selectRoute();
+  expect(await screen.findByLabelText('Route details')).toBeTruthy();
+  expect((await screen.findByRole('alert')).textContent).toBe('Route history is unavailable in this browser.');
+  expect(screen.getByTestId('route-line')).toBeTruthy();
+  expect(savedRouteButtons()).toHaveLength(0);
+});
+
+it('does not add demo routes or failed requests to history', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(jsonResponse(liveResult()))
+    .mockResolvedValueOnce(jsonResponse({
+      status: 'error', mode: 'live', route: null, surface: null,
+      error: { code: 'route_busy', message: 'Busy' },
+    }, 429));
+  vi.stubGlobal('fetch', fetch);
+  const { unmount } = render(<Map />); selectRoute();
+  await waitFor(() => expect(savedRouteButtons()).toHaveLength(1));
+  const stored = window.localStorage.getItem('bike-route-history');
+  fireEvent.click(screen.getByText('Change B'));
+  await screen.findByRole('alert');
+  expect(window.localStorage.getItem('bike-route-history')).toBe(stored);
+  expect(savedRouteButtons()).toHaveLength(1);
+  unmount();
+
+  vi.stubEnv('VITE_USE_SAMPLE', '1');
+  fetch.mockResolvedValueOnce(jsonResponse(sampleRoute));
+  render(<Map />); selectRoute();
+  await screen.findByTestId('route-line');
+  expect(window.localStorage.getItem('bike-route-history')).toBe(stored);
+  expect(savedRouteButtons()).toHaveLength(1);
+  fireEvent.click(savedRouteButtons()[0]);
+  expect(screen.getByLabelText('Route details').textContent).toBe('1.20 km·7 min');
+  expect(screen.getAllByTestId('map-marker').map(marker => marker.dataset.position))
+    .toEqual(['[60.17,24.94]', '[60.2,24.96]']);
+  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(window.localStorage.getItem('bike-route-history')).toBe(stored);
+});
+
+it.each([
+  '{broken',
+  JSON.stringify([{ from: {}, to: {}, result: {} }]),
+  JSON.stringify([{
+    from: { coordinates: [24.94, 60.17], label: null },
+    to: { coordinates: [24.96, 60.2], label: null },
+    result: { ...liveResult(), surface: {} },
+  }]),
+])(
+  'handles corrupted history without breaking routing', async stored => {
+    window.localStorage.setItem('bike-route-history', stored);
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(liveResult())));
+    render(<Map />);
+    expect(screen.getByRole('alert').textContent).toBe('Route history is unavailable in this browser.');
+    expect(savedRouteButtons()).toHaveLength(0);
+    selectRoute();
+    expect(await screen.findByLabelText('Route details')).toBeTruthy();
+    await waitFor(() => expect(savedRouteButtons()).toHaveLength(1));
+    expect(warning).toHaveBeenCalledWith('[route] Could not read route history');
+  },
+);
+
+it('handles history read errors without breaking routing', async () => {
+  const getItem = Storage.prototype.getItem;
+  vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key) {
+    if (key === 'bike-route-history') throw new Error('Storage unavailable');
+    return getItem.call(this, key);
+  });
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(liveResult())));
+  render(<Map />);
+  expect(screen.getByRole('alert').textContent).toBe('Route history is unavailable in this browser.');
+  selectRoute();
+  expect(await screen.findByLabelText('Route details')).toBeTruthy();
+});
 
 it.each([
   ['missing', undefined],
@@ -651,6 +901,7 @@ it('marks demo mode and hides absent sample metrics without live requests', asyn
   expect(screen.queryByRole('heading', { name: 'Surface breakdown' })).toBeNull();
   expect(screen.getByText('Demo · fixed route')).toBeTruthy();
   expect(screen.getByLabelText('Trip summary')).toBeTruthy();
+  expect(screen.queryByRole('region', { name: 'Your routes' })).toBeNull();
   expect(screen.queryByLabelText('Point A')).toBeNull();
   expect(screen.queryByLabelText('Point B')).toBeNull();
   expect(screen.getAllByTestId('map-marker').map(marker => marker.dataset.position)).toEqual([
@@ -659,6 +910,29 @@ it('marks demo mode and hides absent sample metrics without live requests', asyn
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(fetch.mock.calls[0][0]).toBe('/sample-route.json');
 });
+
+it.each(['corrupted history', 'read error'])(
+  'hides unavailable history in demo mode on %s', async failure => {
+    vi.stubEnv('VITE_USE_SAMPLE', '1');
+    if (failure === 'corrupted history') {
+      window.localStorage.setItem('bike-route-history', '{broken');
+    } else {
+      const getItem = Storage.prototype.getItem;
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key) {
+        if (key === 'bike-route-history') throw new Error('Storage unavailable');
+        return getItem.call(this, key);
+      });
+    }
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const fetch = vi.fn().mockResolvedValue(jsonResponse(sampleRoute));
+    vi.stubGlobal('fetch', fetch);
+    render(<Map />); selectRoute();
+    await screen.findByTestId('route-line');
+    expect(screen.queryByRole('region', { name: 'Your routes' })).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][0]).toBe('/sample-route.json');
+  },
+);
 
 it('shows a sample loading error instead of claiming the route is shown', async () => {
   vi.stubEnv('VITE_USE_SAMPLE', '1');

@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from 'react';
 import { isSampleMode } from '../api/routeApi';
 import type { Coordinates } from '../api/routeApi';
 import { useRoute } from '../hooks/useRoute';
+import { useRouteHistory } from '../hooks/useRouteHistory';
+import type { SavedRoute } from '../hooks/useRouteHistory';
 import type { Place } from '../types/place';
 import { SurfaceBarTextChart } from './analytics/SurfaceBarChart';
 import { surfaceColor, surfaceDashArray, surfaceLabel } from './analytics/surfacePresentation';
@@ -48,6 +50,10 @@ function formatDuration(durationSeconds: number): string {
   return minutes === 0 ? `${hours} h` : `${hours} h ${minutes} min`;
 }
 
+function historyPlace(place: Place): string {
+  return place.label ?? `${place.coordinates[1].toFixed(4)}, ${place.coordinates[0].toFixed(4)}`;
+}
+
 const Map = () => {
   const [from, setFrom] = useState<Place | null>(null);
   const [to, setTo] = useState<Place | null>(null);
@@ -59,10 +65,19 @@ const Map = () => {
   const cycleHadErrors = useRef(false);
   const cleanCycleCompleted = useRef(false);
   const missingKeyReported = useRef(false);
-  const { phase, result, message, requestId, retryReady, clear, retry } = useRoute(
+  const { phase, result, message, requestId, retryReady, origin, clear, retry, openSaved } = useRoute(
     from?.coordinates ?? null,
     to?.coordinates ?? null,
   );
+  const { routes: savedRoutes, message: historyMessage, save, clearHistory } = useRouteHistory();
+  const lastSavedRequest = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (phase !== 'ready' || origin !== 'request' || result?.mode !== 'live'
+      || !from || !to || lastSavedRequest.current === requestId) return;
+    lastSavedRequest.current = requestId;
+    save({ from, to, result });
+  }, [phase, origin, result, from, to, requestId, save]);
 
   useEffect(() => {
     if (!cartoApiKey && !missingKeyReported.current) {
@@ -129,7 +144,7 @@ const Map = () => {
     tileunload: handleTileUnload,
     load: handleLayerLoad,
   };
-  const sample = isSampleMode();
+  const sample = isSampleMode() && origin !== 'history';
   const route = result?.route;
   const metrics = route?.properties;
   const hasMetrics = metrics && (metrics.distance_m !== null || metrics.duration_s !== null);
@@ -169,6 +184,12 @@ const Map = () => {
     clear();
     setFrom(null);
     setTo(null);
+  }
+
+  function showSavedRoute(saved: SavedRoute) {
+    openSaved(saved.from.coordinates, saved.to.coordinates, saved.result);
+    setFrom(saved.from);
+    setTo(saved.to);
   }
 
   return (
@@ -215,6 +236,29 @@ const Map = () => {
             {(from || to) && <button className="route-controls__button" onClick={reset}>Reset</button>}
           </div>
         </div>
+        {(!isSampleMode() || savedRoutes.length > 0) && (
+          <section className="route-history" aria-label="Your routes">
+            <div className="route-history__heading">
+              <strong>Your routes</strong>
+              {savedRoutes.length > 0 && (
+                <button className="route-controls__button" onClick={clearHistory}>Clear history</button>
+              )}
+            </div>
+            <p>Routes are saved in this browser.</p>
+            {savedRoutes.length > 0 && (
+              <ol>
+                {savedRoutes.map((saved, index) => (
+                  <li key={index}>
+                    <button className="route-history__route" onClick={() => showSavedRoute(saved)}>
+                      {historyPlace(saved.from)} → {historyPlace(saved.to)} · {(saved.result.route.properties.distance_m / 1000).toFixed(2)} km
+                    </button>
+                  </li>
+                ))}
+              </ol>
+            )}
+            {historyMessage && <p role="alert">{historyMessage}</p>}
+          </section>
+        )}
         {result?.status === 'partial' && (
           <div className="route-controls__notice" role="status">Surface coverage unavailable. {result.error.message}</div>
         )}
