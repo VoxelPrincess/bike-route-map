@@ -9,6 +9,7 @@ const unavailableMessage = 'Route history is unavailable in this browser.';
 
 export type SavedRoute = { from: Place; to: Place; result: LiveRouteResult };
 type HistoryState = { routes: SavedRoute[]; message: string | null };
+type HistoryRead = HistoryState & { readFailed: boolean };
 
 function isPlace(value: unknown): value is Place {
   if (value === null || typeof value !== 'object' || !('coordinates' in value) || !('label' in value)) return false;
@@ -25,27 +26,38 @@ function isSavedRoute(value: unknown): value is SavedRoute {
     && 'result' in value && isLiveRouteResult(value.result);
 }
 
-function readHistory(): HistoryState {
+function readHistory(): HistoryRead {
+  let stored: string | null;
   try {
-    const stored = window.localStorage.getItem(HISTORY_KEY);
-    if (stored === null) return { routes: [], message: null };
+    stored = window.localStorage.getItem(HISTORY_KEY);
+  } catch {
+    console.warn('[route] Could not read route history');
+    return { routes: [], message: unavailableMessage, readFailed: true };
+  }
+  try {
+    if (stored === null) return { routes: [], message: null, readFailed: false };
     const parsed: unknown = JSON.parse(stored);
     if (!Array.isArray(parsed) || !parsed.every(isSavedRoute)) {
       throw new Error('Invalid route history');
     }
-    return { routes: parsed.slice(0, HISTORY_LIMIT), message: null };
+    return { routes: parsed.slice(0, HISTORY_LIMIT), message: null, readFailed: false };
   } catch {
     console.warn('[route] Could not read route history');
-    return { routes: [], message: unavailableMessage };
+    return { routes: [], message: unavailableMessage, readFailed: false };
   }
 }
 
 export function useRouteHistory() {
-  const [history, setHistory] = useState(readHistory);
+  const [history, setHistory] = useState<HistoryState>(readHistory);
   const routes = useRef(history.routes);
 
   const save = useCallback((route: SavedRoute) => {
-    const next = [route, ...routes.current].slice(0, HISTORY_LIMIT);
+    const latest = readHistory();
+    if (latest.readFailed) {
+      setHistory({ routes: routes.current, message: unavailableMessage });
+      return;
+    }
+    const next = [route, ...latest.routes].slice(0, HISTORY_LIMIT);
     try {
       const serialized = JSON.stringify(next);
       window.localStorage.setItem(HISTORY_KEY, serialized);
