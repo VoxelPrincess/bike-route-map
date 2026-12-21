@@ -1,4 +1,6 @@
 // src/api/surfaceApi.ts
+import type { LineString } from "geojson";
+
 type SurfaceBreakdown = unknown;
 
 // Normalize BASE: remove trailing slash if present
@@ -11,7 +13,7 @@ export const SURFACE_API_ENABLED = Boolean(API_BASE);
 /**
  * Returns JSON with coverage breakdown or null if the backend is not configured/down.
  */
-export async function fetchSurfaceBreakdown(lineStringGeoJson: any): Promise<SurfaceBreakdown | null> {
+export async function fetchSurfaceBreakdown(lineStringGeoJson: LineString): Promise<SurfaceBreakdown | null> {
   if (!SURFACE_API_ENABLED) {
     console.info("[surface-api] Skipped: no VITE_API_BASE (no backend on prod yet)");
     return null;
