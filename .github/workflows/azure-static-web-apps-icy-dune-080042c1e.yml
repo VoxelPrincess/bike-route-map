@@ -31,7 +31,7 @@ jobs:
       - name: Typecheck frontend
         run: npm run typecheck
       - name: Test frontend
-        run: npm run test
+        run: exit 1
       - name: Lint frontend
         run: npm run lint
       - name: Build demo frontend
