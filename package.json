@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "lint": "eslint . --ext .ts,.tsx || true",
+    "lint": "eslint . --ext .ts,.tsx",
     "preview": "vite preview",
     "typecheck": "tsc -b",
     "test": "vitest run"

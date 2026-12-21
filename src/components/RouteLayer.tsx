@@ -1,5 +1,6 @@
 import { GeoJSON, Marker, Popup } from "react-leaflet";
 import L from "leaflet";
+import type { Feature, FeatureCollection, Geometry } from "geojson";
 
 const surfaceColors: Record<string, string> = {
     asphalt: "#333333",      // dark gray
@@ -12,8 +13,10 @@ const surfaceColors: Record<string, string> = {
 
 const SHOW_ROUTE = import.meta.env.VITE_SHOW_ROUTE !== '0';
 
-function getRouteStyle(feature: any) {
-  const surface = feature?.properties?.surface;
+function getRouteStyle(feature: Feature | undefined) {
+  const surface = feature?.properties && typeof feature.properties.surface === "string"
+    ? feature.properties.surface
+    : "";
   return {
     color: surfaceColors[surface] || "#6f42c1",
     weight: 6,
@@ -22,7 +25,7 @@ function getRouteStyle(feature: any) {
   };
 }
 
-function RouteLayer({ routeData }: { routeData: any }) {
+function RouteLayer({ routeData }: { routeData: FeatureCollection<Geometry> | null }) {
   if (!SHOW_ROUTE) return null;
 
   const iconA = L.divIcon({
@@ -41,8 +44,9 @@ function RouteLayer({ routeData }: { routeData: any }) {
 
   let startCoords: [number, number] | null = null;
   let endCoords: [number, number] | null = null;
-  if (routeData.features && routeData.features.length > 0) {
-    const coords = routeData.features[0].geometry.coordinates;
+  if (routeData.features.length > 0) {
+    const geometry = routeData.features[0].geometry;
+    const coords = geometry.type === "LineString" ? geometry.coordinates : [];
     if (Array.isArray(coords) && coords.length > 0 && Array.isArray(coords[0]) && coords[0].length === 2) {
       startCoords = [Number(coords[0][1]), Number(coords[0][0])];
       endCoords = [Number(coords[coords.length - 1][1]), Number(coords[coords.length - 1][0])];

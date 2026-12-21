@@ -2,9 +2,14 @@
 
 - **Resource:** `bike-frontend` (Free, Region: West Europe)  
 - **Branch:** `main`  
-- **App location:** `/` • **Output:** `dist` • **API:** *(empty)*  
+- **Artifact:** verified `dist` built by GitHub Actions • **API:** *(empty)*
 - **URL:** https://icy-dune-080042c1e.3.azurestaticapps.net  
 - **Notes:** SPA fallback via `staticwebapp.config.json` prevents 404 on deep links.
+- The workflow runs frontend typecheck, tests, lint, one demo build (`VITE_USE_SAMPLE=1`),
+  copies the Static Web Apps config into `dist`, and scans that artifact before upload.
+- The upload reuses the checked `dist` without asking Azure to build the app again.
+- **Before live release:** the frontend upload does not depend on Backend CI. Add and verify
+  the required backend/frontend revision relationship before enabling live routing.
 
 ### Historical URLs
 
