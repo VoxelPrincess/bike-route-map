@@ -10,8 +10,19 @@ on:
       - main
 
 jobs:
+  backend_checks:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/backend-ci.yml
+    permissions:
+      contents: read
+      packages: write
+
   build_and_deploy_job:
-    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.action != 'closed')
+    needs: backend_checks
+    if: >-
+      ${{ !cancelled() &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.backend_checks.result == 'success') ||
+           (github.event_name == 'pull_request' && github.event.action != 'closed' && needs.backend_checks.result == 'skipped')) }}
     runs-on: ubuntu-latest
     name: Build and Deploy Job
     permissions:
@@ -20,6 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v3
         with:
+          ref: ${{ github.sha }}
           submodules: true
           lfs: false
       - uses: actions/setup-node@v4

@@ -1,6 +1,7 @@
 name: Backend CI
 
 on:
+  workflow_call:
   pull_request:
     branches: [main]
   push:
@@ -17,6 +18,10 @@ jobs:
       commit_sha: ${{ steps.revision.outputs.commit_sha }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Verify main push revision
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - name: Resolve tagged commit
         id: revision
