@@ -7,16 +7,17 @@ from unittest.mock import patch
 
 import main
 from ors_route_service import ORSBadResponseError
-from route_test_support import RouteApiTestCase
+from route_test_support import RouteApiTestCase, header
 
 
 TEST_CLIENT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+AZURE_ORIGIN = "https://icy-dune-080042c1e.3.azurestaticapps.net"
 
 
-def _build_scope(path: str, *, client_id=TEST_CLIENT_ID):
+def _build_scope(path: str, *, client_id=TEST_CLIENT_ID, origin="http://localhost:5173"):
     headers = [
         (b"content-type", b"application/json"),
-        (b"origin", b"http://localhost:5173"),
+        (b"origin", origin.encode()),
     ]
     if client_id is not None:
         headers.append((b"x-route-client", client_id.encode()))
@@ -36,12 +37,12 @@ def _build_scope(path: str, *, client_id=TEST_CLIENT_ID):
     }
 
 
-async def _post_json(path: str, payload, *, client_id=TEST_CLIENT_ID):
+async def _post_json(path: str, payload, *, client_id=TEST_CLIENT_ID, origin="http://localhost:5173"):
     body = json.dumps(payload).encode()
-    return await _post_raw(path, body, client_id=client_id)
+    return await _post_raw(path, body, client_id=client_id, origin=origin)
 
 
-async def _post_raw(path: str, body: bytes, *, client_id=TEST_CLIENT_ID):
+async def _asgi_request(scope, body=b""):
     messages = []
 
     async def receive():
@@ -50,9 +51,14 @@ async def _post_raw(path: str, body: bytes, *, client_id=TEST_CLIENT_ID):
     async def send(message):
         messages.append(message)
 
-    await main.app(_build_scope(path, client_id=client_id), receive, send)
+    await main.app(scope, receive, send)
     start = next(m for m in messages if m["type"] == "http.response.start")
     content = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+    return start, content
+
+
+async def _post_raw(path: str, body: bytes, *, client_id=TEST_CLIENT_ID, origin="http://localhost:5173"):
+    start, content = await _asgi_request(_build_scope(path, client_id=client_id, origin=origin), body)
     return start, json.loads(content)
 
 
@@ -88,6 +94,52 @@ class RouteEndpointContractTests(RouteApiTestCase):
                 }
             ],
         }
+
+    def test_azure_origin_allows_route_preflight(self):
+        for origin in (AZURE_ORIGIN, "http://localhost:5173", "http://127.0.0.1:5173"):
+            with self.subTest(origin=origin):
+                scope = _build_scope("/api/v1/route", origin=origin)
+                scope["method"] = "OPTIONS"
+                scope["headers"].extend([
+                    (b"access-control-request-method", b"POST"),
+                    (b"access-control-request-headers", b"content-type, x-route-client"),
+                ])
+                response, _ = asyncio.run(_asgi_request(scope))
+
+                self.assertEqual(response["status"], 200)
+                self.assertEqual(header(response, "access-control-allow-origin"), origin)
+                self.assertIn("POST", header(response, "access-control-allow-methods").split(", "))
+                allowed = {value.strip().lower() for value in header(
+                    response, "access-control-allow-headers"
+                ).split(",")}
+                self.assertTrue({"content-type", "x-route-client"} <= allowed)
+
+    def test_azure_origin_exposes_retry_after_on_route_rejection(self):
+        held = self.accountant.admission.try_reserve(TEST_CLIENT_ID)
+        self.addCleanup(held.release_slot)
+        with patch.object(main, "fetch_ors_route") as fetch:
+            response, body = asyncio.run(_post_json(
+                "/api/v1/route", self.valid_request, origin=AZURE_ORIGIN,
+            ))
+        self.assertEqual(response["status"], 429)
+        self.assertEqual(body["error"]["code"], "route_busy")
+        self.assertEqual(header(response, "retry-after"), "1")
+        self.assertEqual(header(response, "access-control-allow-origin"), AZURE_ORIGIN)
+        exposed = {value.strip().lower() for value in header(
+            response, "access-control-expose-headers"
+        ).split(",")}
+        self.assertIn("retry-after", exposed)
+        fetch.assert_not_called()
+
+    def test_other_origin_is_not_allowed(self):
+        for origin in ("https://unrelated.example", "https://icy-dune-080042c1e-123.3.azurestaticapps.net"):
+            with self.subTest(origin=origin), patch.object(main, "fetch_ors_route") as fetch:
+                response, _ = asyncio.run(_post_json(
+                    "/api/v1/route", self.valid_request, client_id=None, origin=origin,
+                ))
+                self.assertEqual(response["status"], 400)
+                self.assertIsNone(header(response, "access-control-allow-origin"))
+                fetch.assert_not_called()
 
     def test_ok_response_contains_route_and_surface(self):
         with patch.object(main, "fetch_ors_route", return_value=self.valid_ors_payload):

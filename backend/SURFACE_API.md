@@ -29,8 +29,9 @@ Request-schema validation errors use FastAPI's standard `detail` list.
 
 Unavailable analysis is not represented by an empty successful breakdown.
 The frontend continues to return `null` for non-OK responses.
-CORS allows `http://localhost:5173` and `http://127.0.0.1:5173`; other origins
-are not enabled by this change.
+CORS allows `http://localhost:5173`, `http://127.0.0.1:5173`, and
+`https://icy-dune-080042c1e.3.azurestaticapps.net`. Preview origins are not
+allowed. `Retry-After` is exposed to the browser.
 
 ## Upstream requests and HTTP 406
 
