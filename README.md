@@ -47,7 +47,8 @@ displays a configuration notice.
 Set `VITE_USE_SAMPLE=1` to display the fixed demo route without a backend.
 Demo mode is labeled on the map; metrics absent from the sample are not shown.
 Live failures never fall back to the demo. The icy-dune build explicitly keeps
-sample mode enabled until the cloud backend is connected in #41/#42.
+sample mode enabled until the remaining #42 release steps in
+[DEPLOY.md](./DEPLOY.md) are done.
 
 ```bash
 # install dependencies
@@ -232,6 +233,8 @@ For deployment details, see [DEPLOY.md](./DEPLOY.md).
 - **App location:** `/` • **Output:** `dist` • **API:** *(empty)*  
 - **URL:** https://icy-dune-080042c1e.3.azurestaticapps.net  
 - **Notes:** SPA fallback via `staticwebapp.config.json` prevents 404 on deep links.
+  The published build is still the demo. Remaining #42 release steps are listed
+  in [DEPLOY.md](./DEPLOY.md).
 
 ### 11.4 — Test Updates via Pull Request
 

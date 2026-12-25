@@ -91,8 +91,9 @@
 
 - [X] 12. Containerize FastAPI backend with Docker [#39](https://github.com/VoxelPrincess/bike-route-map/issues/39)
 - [ ] 13. Add PostgreSQL service via docker-compose [#40](https://github.com/VoxelPrincess/bike-route-map/issues/40)
-- [ ] 14. Deploy backend to Azure (Container Apps or App Service) [#41](https://github.com/VoxelPrincess/bike-route-map/issues/41)
+- [X] 14. Deploy backend to Azure (Container Apps or App Service) [#41](https://github.com/VoxelPrincess/bike-route-map/issues/41)
 - [ ] 15. Connect frontend to deployed backend [#42](https://github.com/VoxelPrincess/bike-route-map/issues/42)
+      The published site is still in sample mode. Remaining release steps are in [DEPLOY.md](./DEPLOY.md).
 
 ---
 

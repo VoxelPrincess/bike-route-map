@@ -174,8 +174,9 @@ final PR revision, not inferred from this document.
 ## 6. Release boundary
 
 - **PR 2:** backend accounting, HTTP contract, logs and local tests.
-- **#42:** stable UUID/header, production CORS/origin and API URL, screen messages,
-  `Retry-After` countdown, manual retry, A/B persistence and expected-limit console behavior.
+- **#42:** stable UUID/header, screen messages, `Retry-After` countdown, manual
+  retry, A/B persistence and expected-limit console behavior are implemented.
+  Production CORS is on `main`. Remaining release steps are in [DEPLOY.md](../DEPLOY.md).
 - **Before public traffic:** storage provisioning and journal initialization,
   secret configuration, Azure cancellation/contention and scale-to-zero checks,
   publication slot selection, cost alerts and a tested stop procedure. Live ORS
